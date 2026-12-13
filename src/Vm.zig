@@ -204,7 +204,18 @@ pub const Method = struct {
 
     pub const no_vtable = std.math.maxInt(u16);
 
-    pub const Shape = enum(u8) { unknown, normal, empty, getter, setter };
+    pub const Shape = enum(u8) {
+        unknown,
+        normal,
+        empty,
+        getter,
+        setter,
+        /// Returns a constant: int `shape_off` (sign-extended) if
+        /// `shape_op` is 0, else null.
+        constant,
+        /// `return this`.
+        this,
+    };
 
     /// Signature-polymorphic MethodHandle methods (see invoke.zig).
     pub const Poly = enum(u8) { none, invoke_basic, link_static, link_special, link_virtual, link_interface, invoke_exact, invoke_generic };
@@ -961,11 +972,19 @@ pub inline fn selectVirtual(vm: *Vm, recv: ClassId, m: *Method) Error!*Method {
     return vm.selectSlow(recv, m);
 }
 
+inline fn dispatchKey(recv: ClassId, m: *const Method) u64 {
+    return (@as(u64, recv.raw()) << 32) | @backingInt(m.id);
+}
+
+inline fn dispatchSlot(vm: *const Vm, recv: ClassId, m: *const Method) usize {
+    return @intCast((recv.raw() *% 0x9E37 +% @backingInt(m.id)) & (vm.dispatch_l1.len - 1));
+}
+
 const DispatchEntry = struct { key: u64 = 0, m: ?*Method = null };
 
 fn selectSlow(vm: *Vm, recv: ClassId, m: *Method) Error!*Method {
-    const key = (@as(u64, recv.raw()) << 32) | @backingInt(m.id);
-    const l1 = &vm.dispatch_l1[@intCast((recv.raw() *% 0x9E37 +% @backingInt(m.id)) & (vm.dispatch_l1.len - 1))];
+    const key = dispatchKey(recv, m);
+    const l1 = &vm.dispatch_l1[dispatchSlot(vm, recv, m)];
     if (l1.key == key) if (l1.m) |hit| return hit;
     if (vm.dispatch_cache.get(key)) |hit| {
         l1.* = .{ .key = key, .m = hit };

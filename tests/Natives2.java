@@ -79,6 +79,18 @@ public class Natives2 {
             + " " + (arr instanceof Cloneable) + " " + (arr instanceof IfA[]) + " " + (arr instanceof java.io.Serializable) + " " + IfA.class.isAssignableFrom(IfD.class)
             + " " + IfE.class.isInstance(new IfC()) + " " + IfA.class.isAssignableFrom(IfB.class) + " " + IfB.class.isAssignableFrom(IfA.class));
 
+        // Frameless call shapes and the fused aload_0 + getfield.
+        Shapes sh = new Shapes();
+        for (int round = 0; round < 3; round++) { // first calls classify, later ones take the shapes
+            System.out.println("shapes: " + sh.m1() + " " + sh.five() + " " + sh.b() + " " + sh.sh() + " " + sh.nul() + " " + (sh.self() == sh)
+                + " " + sh.yes() + " " + sh.ch() + " " + Shapes.acc(sh) + " " + sh.sum() + " " + Shapes.fused(sh, round) + " " + sh.l());
+            try { Shapes.acc(null); System.out.println("no NPE"); } catch (NullPointerException e) { System.out.println("acc NPE"); }
+            try { Shapes.fused(null, round); System.out.println("no NPE"); }
+            catch (NullPointerException e) { System.out.println("fused NPE line " + e.getStackTrace()[0].getLineNumber()); }
+            try { Shapes.set(null, 1); System.out.println("no NPE"); } catch (NullPointerException e) { System.out.println("set NPE"); }
+            Shapes.set(sh, 40 + round);
+        }
+
         // Parameters without MethodParameters attribute.
         Parameter[] ps = m.getParameters();
         System.out.println("params: " + ps.length + " " + ps[0].getType());
@@ -119,3 +131,25 @@ interface IfB extends IfA {}
 interface IfE {}
 class IfC implements IfB, Runnable { public void run() {} }
 class IfD extends IfC implements IfE, IfA {}
+
+class Shapes {
+    int v = 7; long w = 1L << 40; char c = 'z';
+    int m1() { return -1; }
+    int five() { return 5; }
+    int b() { return -100; }
+    int sh() { return 30000; }
+    Object nul() { return null; }
+    Shapes self() { return this; }
+    boolean yes() { return true; }
+    char ch() { return c; }
+    long l() { return w; }
+    static int acc(Shapes s) { return s.v; }
+    static void set(Shapes s, int x) { s.v = x; }
+    int sum() { return v + v + (int) (w >> 40); }
+    static int fused(Shapes s, int k) {
+        int r = k;
+        if (k > 0) r += 2;
+        return
+            s.v + r;
+    }
+}

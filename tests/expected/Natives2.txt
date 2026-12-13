@@ -18,6 +18,18 @@ copy exc: ArrayIndexOutOfBoundsException
 copy exc: NegativeArraySizeException
 pkg: true true java.lang true
 iface: true true true true true true true true false true false
+shapes: -1 5 -100 30000 null true true z 7 15 7 1099511627776
+acc NPE
+fused NPE line 152
+set NPE
+shapes: -1 5 -100 30000 null true true z 40 81 43 1099511627776
+acc NPE
+fused NPE line 152
+set NPE
+shapes: -1 5 -100 30000 null true true z 41 83 45 1099511627776
+acc NPE
+fused NPE line 152
+set NPE
 params: 1 int
 annotated return type: int
 own stack has main: true

@@ -101,6 +101,19 @@ fn fcmp(a: f64, b: f64, nan_result: i32) i32 {
 
 // ------------------------------------------------------------ frames
 
+/// pushFrame's common case, inlined into the call path: room on the slot
+/// stack and in the frame list, not synchronized.
+inline fn pushFrameFast(vm: *Vm, t: *Thread, m: *Method, locals: u32) Error!void {
+    const need = @as(u64, locals) + m.max_locals + m.max_stack + 4;
+    if (need > t.slots.len - Thread.stack_reserve or t.frames.items.len == t.frames.capacity or m.flags.synchronized)
+        return pushFrame(vm, t, m, locals);
+    // Locals past the arguments may hold stale reference tags; there are
+    // usually only a few, so a plain loop beats a memset call.
+    var i = locals + m.arg_slots;
+    while (i < locals + m.max_locals) : (i += 1) t.tags[i] = 0;
+    t.frames.appendAssumeCapacity(.{ .method = m, .pc = 0, .locals = locals, .sp = locals + m.max_locals });
+}
+
 fn pushFrame(vm: *Vm, t: *Thread, m: *Method, locals: u32) Error!void {
     const need = @as(u64, locals) + m.max_locals + m.max_stack + 4;
     // The last `stack_reserve` slots are only usable while constructing the
@@ -259,6 +272,11 @@ const Quick = struct {
     const put_u8 = 0xd3;
     const put_bool = 0xd4;
     const put_u16 = 0xd5;
+    /// aload_0 fused with the quickened getfield after it (that getfield's
+    /// opcode + 0x0b); the getfield itself stays in place for jumps to it.
+    const a0_get_i32 = 0xd6;
+    const a0_get_i16 = 0xdb;
+    const a0_fuse = 0x0b;
 
     fn get(k: Kind) u8 {
         return switch (k) {
@@ -304,7 +322,36 @@ fn classify(m: *Method) Method.Shape {
     const c = m.code;
     if (m.flags.synchronized or m.flags.native or c.len == 0) return .normal;
     if (c.len == 1 and c[0] == 0xb1) return .empty; // return
-    if (m.flags.static or c.len < 5 or c[0] != 0x2a) return .normal; // aload_0
+    // A constant: iconst_m1..5 / bipush / sipush / aconst_null, then xreturn.
+    if (c.len >= 2 and c.len <= 4 and m.ret != .long and m.ret != .double) {
+        const ret = c[c.len - 1];
+        const int_ret = ret == 0xac and m.ret != .ref;
+        switch (c[0]) {
+            0x02...0x08 => if (c.len == 2 and int_ret) {
+                m.shape_off = @bitCast(@as(i16, @as(i8, @intCast(c[0])) - 3));
+                return .constant;
+            },
+            0x10 => if (c.len == 3 and int_ret) {
+                m.shape_off = @bitCast(@as(i16, @as(i8, @bitCast(c[1]))));
+                return .constant;
+            },
+            0x11 => if (c.len == 4 and int_ret) {
+                m.shape_off = std.mem.readInt(u16, c[1..3], .big);
+                return .constant;
+            },
+            0x01 => if (c.len == 2 and ret == 0xb0) {
+                m.shape_op = 1;
+                return .constant;
+            },
+            0x2a => if (c.len == 2 and ret == 0xb0 and !m.flags.static) return .this,
+            else => {},
+        }
+    }
+    // Getters and setters: instance methods on `this`, and static
+    // accessors (access$NNN) on their first argument, whose null case
+    // runs the real method.
+    const a0 = c.len > 0 and (c[0] == 0x2a or (c[0] >= Quick.a0_get_i32 and c[0] <= Quick.a0_get_i16));
+    if (c.len < 5 or !a0 or (m.flags.static and m.arg_slots == 0)) return .normal;
     const ret_ok = c.len == 5 and switch (c[1]) { // getfield; xreturn
         Quick.get_i32, Quick.get_i8, Quick.get_u16, Quick.get_i16 => c[4] == 0xac or c[4] == 0xae,
         Quick.get_i64 => c[4] == 0xad or c[4] == 0xaf,
@@ -477,7 +524,18 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             pc += 1;
             continue :dispatch code[pc];
         },
-        0x2a...0x2d => |op| { // aload_n
+        0x2a => { // aload_0: fuse with a quickened getfield after it
+            const next = code[pc + 1];
+            if (next >= Quick.get_i32 and next <= Quick.get_i16) {
+                code[pc] = next + Quick.a0_fuse;
+                continue :dispatch code[pc];
+            }
+            copySlot(rg, sp, lp);
+            sp += 1;
+            pc += 1;
+            continue :dispatch code[pc];
+        },
+        0x2b...0x2d => |op| { // aload_n
             copySlot(rg, sp, lp + op - 0x2a);
             sp += 1;
             pc += 1;
@@ -1215,7 +1273,18 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
                     pc += invokeLength(op);
                     continue :dispatch code[pc];
                 },
-                .getter => {
+                .constant => {
+                    if (target.shape_op == 0) putInt(rg, base, u32of(@as(i16, @bitCast(target.shape_off)))) else putRef(rg, base, .null);
+                    sp = base + 1;
+                    pc += invokeLength(op);
+                    continue :dispatch code[pc];
+                },
+                .this => {
+                    sp = base + 1;
+                    pc += invokeLength(op);
+                    continue :dispatch code[pc];
+                },
+                .getter => if (s[base] != 0) {
                     const obj: Ref = .from(s[base]);
                     const off: u32 = target.shape_off;
                     sp = base + 1;
@@ -1234,7 +1303,7 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
                     pc += invokeLength(op);
                     continue :dispatch code[pc];
                 },
-                .setter => {
+                .setter => if (s[base] != 0) {
                     const obj: Ref = .from(s[base]);
                     const off: u32 = target.shape_off;
                     const v = s[base + 1];
@@ -1251,7 +1320,7 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
                     continue :dispatch code[pc];
                 },
             }
-            try pushFrame(vm, t, target, base);
+            try pushFrameFast(vm, t, target, base);
             fi = t.frames.items.len - 1;
             m = target;
             cls = vm.class(m.class);
@@ -1432,6 +1501,32 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
                 else => unreachable,
             }
             pc += 3;
+            continue :dispatch code[pc];
+        },
+        // ---- aload_0 + quickened getfield
+        Quick.a0_get_i32...Quick.a0_get_i16 => |op| {
+            const obj: Ref = .from(s[lp]);
+            if (obj == .null) { // run them apart: the getfield throws at its own pc
+                copySlot(rg, sp, lp);
+                sp += 1;
+                pc += 1;
+                continue :dispatch code[pc];
+            }
+            const off = Quick.offset(code, pc + 1);
+            switch (op - Quick.a0_fuse) {
+                Quick.get_i32 => putInt(rg, sp, heap.get(u32, obj, off)),
+                Quick.get_ref => putRef(rg, sp, heap.getRef(obj, off)),
+                Quick.get_i64 => {
+                    putLong(rg, sp, heap.get(u64, obj, off));
+                    sp += 1;
+                },
+                Quick.get_i8 => putInt(rg, sp, u32of(heap.get(i8, obj, off))),
+                Quick.get_u16 => putInt(rg, sp, heap.get(u16, obj, off)),
+                Quick.get_i16 => putInt(rg, sp, u32of(heap.get(i16, obj, off))),
+                else => unreachable,
+            }
+            sp += 1;
+            pc += 4;
             continue :dispatch code[pc];
         },
         // ---- quickened putfield: objectref, value ->
