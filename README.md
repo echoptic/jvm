@@ -127,7 +127,8 @@ their GC-updated argument slots.
 | `src/libjvm.zig` | `libjvm.so`: JNI invocation API and the JNI 1.8 function table, generated from comptime name lists |
 | `src/StringPool.zig` | global string interner |
 | `src/classfile.zig` | Java 8 class file parser (major ≤ 52; post-8 constant kinds rejected) |
-| `src/ClassPath.zig` | jar (std.zip, compact name index) and directory class path |
+| `src/ClassPath.zig` | boot class path: jars (read from the mapping) and directories |
+| `src/ZipIndex.zig` | memory-mapped zip central directory with an in-place name index (boot jars and `java.util.zip.ZipFile`) |
 | `src/Vm.zig` | classes, linking, field layout, vtables, resolution, strings, exceptions, roots, Zig→Java calls |
 | `src/interp.zig` | the interpreter (all Java 8 opcodes) |
 | `src/indy.zig` | `invokedynamic` via native LambdaMetafactory/altMetafactory: synthetic class per call site, captures packed as fields |
@@ -155,10 +156,11 @@ reflection-heavy event buses):
 cd server && jvm8 -rt /path/to/rt.jar -Xmx6g -jar forge-1.7.10-...-universal.jar nogui
 ```
 
-Measured on 4 cores: GTNH reaches "Done" after about 10.5 minutes (mod
-loading is pure interpretation), creates and reloads worlds, accepts FML
-clients (handshake, registry sync, chunks, keep-alives), and stops cleanly
-saving every dimension. Peak RSS is about 2.1 GB. The server falls behind
+Measured on 4 cores: GTNH reaches "Done" after about 8.3 minutes (mod
+loading is pure interpretation; about 20% of it is class loading, most of
+that in the mods' ASM transformers, and 8% is GC), creates and reloads
+worlds, accepts FML clients (handshake, registry sync, chunks, keep-alives),
+and stops cleanly saving every dimension. Peak RSS is about 2.2-2.4 GB. The server falls behind
 ("Can't keep up") mainly while generating chunks: 3 warnings in a 60 s
 session with one player on an existing world.
 
@@ -204,6 +206,19 @@ init), on x86_64 Linux, ReleaseFast with the official Zig build:
 |---|---|---|---|
 | Bench total | 0.49 s, 22 MB RSS | 0.70 s, 62 MB | 0.19 s, 69 MB |
 | server startup | 2.25 s, 36 MB RSS | 2.57 s, 107 MB | 1.54 s, 124 MB |
+
+Startup of small programs (wall time, best of 10; `Lam` is a streams +
+lambdas + `String.format` hello):
+
+| | jvm8 | HotSpot 8 `-Xint` | HotSpot 8 (JIT, CDS) |
+|---|---|---|---|
+| Hello | 8-10 ms, 12 MB RSS | 36 ms, 23 MB | 34 ms, 25 MB |
+| Lam | 13 ms, 16 MB RSS | 71 ms, 26 MB | 67 ms, 32 MB |
+
+Startup does little work up front: jars are memory-mapped and indexed in
+place (`ZipIndex.zig`: one u32 per entry, no names copied), boot classes are
+inflated straight from the mapping, natives are bound only for classes that
+have any, and lambdas are spun natively instead of through LambdaForms.
 
 What made the difference, found with `perf`:
 
