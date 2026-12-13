@@ -1,0 +1,36 @@
+mkdirs true true
+len 7 exists true file true
+read [hello] [x]
+available 7 skip 2 next l
+raf len 106 ptr 106
+raf long 1234567890123
+raf len2 50
+raf int cafebabe
+FNF true
+mkdir true again false
+rename true old false new true
+createNew true again false
+list [b.txt, c, r.bin, sub]
+setLastModified true 1000000000000
+canonical true
+space true true
+crc 1289482666 adler 3469837800
+level 0 nowrap false ok true compressed false remaining 0 adler true
+level 0 nowrap true ok true compressed false remaining 0 adler true
+level 1 nowrap false ok true compressed true remaining 0 adler true
+level 1 nowrap true ok true compressed true remaining 0 adler true
+level 6 nowrap false ok true compressed true remaining 0 adler true
+level 6 nowrap true ok true compressed true remaining 0 adler true
+level 9 nowrap false ok true compressed true remaining 0 adler true
+level 9 nowrap true ok true compressed true remaining 0 adler true
+gzip true
+jar main com.example.Main size 3
+entries [META-INF/MANIFEST.MF, data.txt, dir/stored.bin]
+entry size 100000 method 8 crc true
+data true
+stored [1, 2, 3]
+dir lookup false missing null
+zis META-INF/MANIFEST.MF 55
+zis data.txt 100000
+zis dir/stored.bin 3
+cleaned true

@@ -1,0 +1,17 @@
+counter 160000
+alive after join false state TERMINATED
+sum 5050
+futures 285
+latch true 5
+chm 100 30
+terminated true
+sleep interrupted
+slept true
+handoff
+handler got boom
+proc out err exit 3
+exec failed: ENOENT
+client got PING
+socket read 42
+main done
+last words

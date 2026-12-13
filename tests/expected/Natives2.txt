@@ -1,0 +1,28 @@
+copy equal: true
+copy attrs: true
+zip hit: dir/a.txt 5 false
+zip miss: null
+zip dir: dir/ true
+zip utf8: 1
+zip null: name
+zip closed: zip file closed
+inflated invoke sum: 1275
+inflated ctor: ok
+str: true false false false true 0 0 -2147483648
+copy: hel hello__ ell 0 [1, 2, 0] [3, 0]
+copy exc: NegativeArraySizeException
+copy exc: NullPointerException
+copy exc: IllegalArgumentException 3 > 1
+copy exc: ArrayIndexOutOfBoundsException
+copy exc: ArrayIndexOutOfBoundsException
+copy exc: NegativeArraySizeException
+pkg: true true java.lang true
+iface: true true true true true true true true false true false
+params: 1 int
+annotated return type: int
+own stack has main: true
+other thread stack: main
+swapped ints: [1, 16909060, -2, 123456789] first byte 1
+swapped longs: 102030405060708 -1
+deep: StackOverflowError true
+trace capped: true

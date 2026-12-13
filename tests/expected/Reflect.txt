@@ -1,0 +1,23 @@
+5 -3 65 -3 65 5.0
+1.5 7.0
+hi 2
+IAE array element type mismatch
+AIOOBE
+IAE2
+IAE3
+true true
+1099511627776 1.09951163E12
+2 3 4 9
+[[Ljava.lang.String; 0
+122 z
+true 1
+run
+true
+hi!yo!
+2020-01-02 1970-01-01T00:00:00Z
+Reflect$Str | Str | class Reflect | true
+Reflect$Gen | Gen | class Reflect | true
+Reflect$E | E | class Reflect | true
+Reflect$Inner | Inner | class Reflect | true
+Reflect$SeedEntry | SeedEntry | class Reflect | true
+|true|Local|true|static void Reflect.nested()

@@ -1,0 +1,44 @@
+int ops: -2147483648 -2147483648 0 -3 -1 -4 15 2
+long ops: -9223372036854775808 -9223372036854775808 -3 2 15 121932631112635269
+float: 0.3 Infinity NaN Infinity 0 2147483647 -9223372036854775808 1.5
+double: 0.30000000000000004 1.4142135623730951 1.4142135623730951 0.8414709848078965 9.223372036854776E18 1.0E-5 100.0 1.234567890123E12
+casts: -56 4464 A 122 127 3 -3 3 -2
+compare: 1 true false 1 1111 ff -ff
+parse: -1234 9876543210 3.25 127 true
+Hello, Wörld! ☃ len=15 upper=HELLO, WÖRLD! ☃ idx=7 sub=Wörld hash=1076981759
+9,8,7,6,5,4,3,2,1,0 a-b-c 4 trim|false
+intern: false true true -1 2 128512
+switch on string: beta
+Circle area=3.141592653589793 Base(circle)
+Rect area=12.0 Base(rect)
+Circle area=0.7853981633974483 Base(circle)
+total area 15.926990816987242 instanceof true false
+RED:0 GREEN:1 BLUE:2 RED:0 BLUE [RED, GREEN, BLUE]
+enummap {RED=1, GREEN=2}
+grid [[0, 0, 0, 0], [0, 1, 2, 3], [0, 2, 4, 6]]
+[-2, 1, 3, 5, 9] [apple, banana, fig, pear] [apple, banana, fig, pear, null, null]
+xyz [false, true, false] [1.5, -2.25] [[I String[] int
+ArrayStoreException java.lang.String
+freq {brown=1, dog=1, end=1, fox=1, jumps=1, lazy=1, over=1, quick=1, the=3}
+deque [4, 3, 2, 1, 0, 0, 10, 20, 30, 40] [3, 1, 2] [1, 2, 3]
+pq 8 5 3 1 
+lambda 49 5 [made] 112 10
+sorted [10, 8, 7, 5, 4, 2, 1]
+runnable ran, counter=42
+stream 240 15
+caught java.lang.ArithmeticException: / by zero
+caught java.lang.ClassCastException: java.lang.String cannot be cast to java.lang.Integer
+caught java.lang.ArrayIndexOutOfBoundsException: 5
+caught NPE
+caught java.lang.NegativeArraySizeException: -1
+caught StackOverflowError
+finally ran
+chained: wrapped cause=inner at main:112
+caught java.lang.ClassNotFoundException: does.not.Exist
+fib(20)=6765 counter=42
+boxing true true true Q
+thread body ran
+String.format    42|ab    |2.718|ff
+big 1000 cdefghijkl
+hashCode stable: true 30817 994 256 1073217536
+done
