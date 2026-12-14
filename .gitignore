@@ -2,4 +2,4 @@ zig-out/
 zig-out-rel/
 .zig-cache/
 tests/out/
-jre/
+/jre
