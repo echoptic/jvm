@@ -35,7 +35,7 @@ classes: std.ArrayList(*Class) = .empty,
 class_map: std.AutoHashMapUnmanaged(u64, ClassId) = .empty,
 /// Packages ("java/lang") of the classes the boot loader defined, for
 /// Package.getSystemPackage0.
-boot_packages: std.AutoArrayHashMapUnmanaged(Str, void) = .empty,
+boot_packages: std.array_hash_map.Auto(Str, void) = .empty,
 /// Class loader objects by loader id (GC roots); id 0 is the boot loader.
 /// An id is stored in a hidden field of the ClassLoader object, because
 /// the object itself moves.

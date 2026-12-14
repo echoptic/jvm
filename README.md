@@ -1,7 +1,7 @@
 # jvm8: a memory-frugal Java 8 interpreter in Zig
 
 A JVM SE 8 bytecode interpreter written against **Zig master**
-(tested with the official `0.18.0-dev.1708+99ab0934a` build), using only the
+(tested with the official `0.18.0-dev.1813+f034c7617` build), using only the
 standard library. It boots the real JDK 8
 class library (`rt.jar`) through `System.initializeSystemClass`, as HotSpot
 does, so `System.out`, collections, `String.format`, streams, lambdas,
