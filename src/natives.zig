@@ -437,6 +437,7 @@ fn arraycopy(vm: *Vm, t: *Thread, args: []u32) Error!u64 {
                 return vm.throw(t, "java/lang/ArrayStoreException", "arraycopy: element type mismatch");
             d[dp + i] = v.raw();
         }
+        h.barrierAll(dst);
         return 0;
     }
     const sbytes = h.bytes(src) + 8 + sp * esize;
@@ -446,6 +447,7 @@ fn arraycopy(vm: *Vm, t: *Thread, args: []u32) Error!u64 {
         std.mem.copyForwards(u8, dbytes[0 .. n * esize], sbytes[0 .. n * esize])
     else
         std.mem.copyBackwards(u8, dbytes[0 .. n * esize], sbytes[0 .. n * esize]);
+    if (sc.elem == .ref and n > 0) h.barrierAll(dst);
     return 0;
 }
 
@@ -623,7 +625,7 @@ fn packageGetSystemPackages0(vm: *Vm, t: *Thread, _: []u32) Error!u64 {
         const with_slash = try std.mem.concat(vm.gpa, u8, &.{ vm.str(pkg), "/" });
         defer vm.gpa.free(with_slash);
         const str = try vm.newString(t, with_slash);
-        vm.heap.arrayData(u32, vm.handle(h))[i] = str.raw();
+        vm.heap.arraySetRef(vm.handle(h), i, str.raw());
     }
     return retRef(vm.handle(h));
 }
@@ -740,7 +742,7 @@ fn classGetInterfaces0(vm: *Vm, t: *Thread, args: []u32) Error!u64 {
     const arr = try newClassArray(vm, t, c.interfaces.len);
     for (c.interfaces, 0..) |iface, i| {
         const m = try vm.mirror(t, iface);
-        vm.heap.arrayData(u32, arr)[i] = m.raw();
+        vm.heap.arraySetRef(arr, i, m.raw());
     }
     return retRef(arr);
 }
@@ -760,12 +762,12 @@ fn classGetEnclosingMethod0(vm: *Vm, t: *Thread, args: []u32) Error!u64 {
     const arr_h = try vm.pushHandle(try vm.newArray(t, oa, 3));
     defer vm.popHandles(arr_h);
     const cls = try vm.mirror(t, try vm.loadClassFrom(t, mirrorClass(vm, args).loader, n.enclosing_class, true));
-    vm.heap.arrayData(u32, vm.handle(arr_h))[0] = cls.raw();
+    vm.heap.arraySetRef(vm.handle(arr_h), 0, cls.raw());
     if (n.enclosing_method_name != .empty) {
         const name = try vm.internedString(vm.str(n.enclosing_method_name));
-        vm.heap.arrayData(u32, vm.handle(arr_h))[1] = name.raw();
+        vm.heap.arraySetRef(vm.handle(arr_h), 1, name.raw());
         const desc = try vm.internedString(vm.str(n.enclosing_method_desc));
-        vm.heap.arrayData(u32, vm.handle(arr_h))[2] = desc.raw();
+        vm.heap.arraySetRef(vm.handle(arr_h), 2, desc.raw());
     }
     return retRef(vm.handle(arr_h));
 }
@@ -783,7 +785,7 @@ fn classGetDeclaredClasses0(vm: *Vm, t: *Thread, args: []u32) Error!u64 {
         _ = try vm.pushHandle(try vm.mirror(t, cid));
     }
     const arr = try newClassArray(vm, t, members.len);
-    for (vm.handles.items[h0..], 0..) |m, i| vm.heap.arrayData(u32, arr)[i] = m.raw();
+    for (vm.handles.items[h0..], 0..) |m, i| vm.heap.arraySetRef(arr, i, m.raw());
     return retRef(arr);
 }
 
@@ -815,7 +817,7 @@ fn exceptionTypes(vm: *Vm, t: *Thread, cid: ClassId, extra: ?*const classfile.Ex
     for (list, 0..) |idx, i| {
         const ex = try vm.resolveClass(t, vm.class(cid), idx);
         const m = try vm.mirror(t, ex);
-        vm.heap.arrayData(u32, vm.handle(h))[i] = m.raw();
+        vm.heap.arraySetRef(vm.handle(h), i, m.raw());
     }
     return vm.handle(h);
 }
@@ -910,7 +912,7 @@ fn paramTypes(vm: *Vm, t: *Thread, loader: u32, desc: []const u8) Error!Ref {
     while (desc[i] != ')') : (k += 1) {
         const end = Vm.skipType(desc, i);
         const m = try typeMirror(vm, t, loader, desc[i..end]);
-        vm.heap.arrayData(u32, vm.handle(h))[k] = m.raw();
+        vm.heap.arraySetRef(vm.handle(h), k, m.raw());
         i = end;
     }
     return vm.handle(h);
@@ -953,7 +955,7 @@ fn classGetDeclaredFields0(vm: *Vm, t: *Thread, args: []u32) Error!u64 {
             .{ .ref = vm.handle(sig_h) },
             .{ .ref = vm.handle(ann_h) },
         });
-        vm.heap.arrayData(u32, vm.handle(arr_h))[k] = vm.handle(obj_h).raw();
+        vm.heap.arraySetRef(vm.handle(arr_h), k, vm.handle(obj_h).raw());
         vm.popHandles(obj_h);
         k += 1;
     }
@@ -1023,7 +1025,7 @@ fn declaredMethods(vm: *Vm, t: *Thread, args: []u32, ctors: bool) Error!u64 {
                 .{ .ref = vm.handle(pann_h) }, .{ .ref = vm.handle(def_h) },
             });
         }
-        vm.heap.arrayData(u32, vm.handle(arr_h))[k] = vm.handle(obj_h).raw();
+        vm.heap.arraySetRef(vm.handle(arr_h), k, vm.handle(obj_h).raw());
         vm.popHandles(obj_h);
         k += 1;
     }
@@ -1172,7 +1174,7 @@ fn securityGetClassContext(vm: *Vm, t: *Thread, _: []u32) Error!u64 {
     }
     const n = vm.handles.items.len - h0;
     const arr = try newClassArray(vm, t, n);
-    for (vm.handles.items[h0..], 0..) |m, k| vm.heap.arrayData(u32, arr)[k] = m.raw();
+    for (vm.handles.items[h0..], 0..) |m, k| vm.heap.arraySetRef(arr, k, m.raw());
     return retRef(arr);
 }
 
@@ -1293,7 +1295,7 @@ fn runtimeMaxMemory(vm: *Vm, _: *Thread, _: []u32) Error!u64 {
 }
 fn runtimeGc(vm: *Vm, _: *Thread, _: []u32) Error!u64 {
     // Natives are not safepoints; request a collection at the next one.
-    vm.heap.gc_requested = true;
+    vm.heap.requestFull();
     return 0;
 }
 
@@ -1408,7 +1410,8 @@ fn storeElem(vm: *Vm, a: Ref, i: u32, k: Kind, v: u64) void {
     switch (k) {
         .boolean, .byte => vm.heap.arrayData(u8, a)[i] = @truncate(v),
         .char, .short => vm.heap.arrayData(u16, a)[i] = @truncate(v),
-        .int, .float, .ref => vm.heap.arrayData(u32, a)[i] = @truncate(v),
+        .int, .float => vm.heap.arrayData(u32, a)[i] = @truncate(v),
+        .ref => vm.heap.arraySetRef(a, i, @truncate(v)),
         .long, .double => vm.heap.arrayData(u64, a)[i] = v,
         .void => unreachable,
     }
@@ -1455,7 +1458,7 @@ fn arraySet(vm: *Vm, t: *Thread, args: []u32) Error!u64 {
         const comp = vm.class(vm.heap.classOf(a)).component;
         if (v != .null and !vm.isAssignable(vm.heap.classOf(v), comp))
             return vm.throw(t, "java/lang/IllegalArgumentException", "array element type mismatch");
-        vm.heap.arrayData(u32, a)[i] = v.raw();
+        vm.heap.arraySetRef(a, i, v.raw());
         return 0;
     }
     if (v == .null) return vm.throw(t, "java/lang/IllegalArgumentException", null);
@@ -1513,7 +1516,7 @@ fn newMulti(vm: *Vm, t: *Thread, cid: ClassId, dims: []const i32) Error!Ref {
         const comp = vm.class(cid).component;
         for (0..@intCast(dims[0])) |k| {
             const sub = try newMulti(vm, t, comp, dims[1..]);
-            vm.heap.arrayData(u32, vm.handle(h))[k] = sub.raw();
+            vm.heap.arraySetRef(vm.handle(h), k, sub.raw());
         }
     }
     return vm.handle(h);
@@ -1531,7 +1534,7 @@ const unsafe_natives = [_]Entry{
     .{ "sun/misc/Unsafe.staticFieldBase(Ljava/lang/reflect/Field;)Ljava/lang/Object;", unsafeStaticFieldBase },
     .{ "sun/misc/Unsafe.compareAndSwapInt(Ljava/lang/Object;JII)Z", unsafeCasInt },
     .{ "sun/misc/Unsafe.compareAndSwapLong(Ljava/lang/Object;JJJ)Z", unsafeCasLong },
-    .{ "sun/misc/Unsafe.compareAndSwapObject(Ljava/lang/Object;JLjava/lang/Object;Ljava/lang/Object;)Z", unsafeCasInt },
+    .{ "sun/misc/Unsafe.compareAndSwapObject(Ljava/lang/Object;JLjava/lang/Object;Ljava/lang/Object;)Z", unsafeCasObject },
     .{ "sun/misc/Unsafe.ensureClassInitialized(Ljava/lang/Class;)V", unsafeEnsureClassInitialized },
     .{ "sun/misc/Unsafe.shouldBeInitialized(Ljava/lang/Class;)Z", unsafeShouldBeInitialized },
     .{ "sun/misc/Unsafe.allocateInstance(Ljava/lang/Class;)Ljava/lang/Object;", unsafeAllocateInstance },
@@ -1603,6 +1606,19 @@ fn unsafeCasInt(vm: *Vm, _: *Thread, args: []u32) Error!u64 {
     if (p.* != args[4]) return 0;
     p.* = args[5];
     return 1;
+}
+
+fn unsafeCasObject(vm: *Vm, t: *Thread, args: []u32) Error!u64 {
+    const r = try unsafeCasInt(vm, t, args);
+    if (r != 0) unsafeBarrier(vm, ref(args, 1), long(args, 2), .from(args[5]));
+    return r;
+}
+
+/// Write barrier for an Unsafe reference store at (base, offset): only
+/// heap objects need one (not statics, not raw memory).
+fn unsafeBarrier(vm: *Vm, base: Ref, offset: u64, v: Ref) void {
+    if (base == .null or offset & static_offset_flag != 0) return;
+    vm.heap.barrier(base, v);
 }
 
 fn unsafeCasLong(vm: *Vm, _: *Thread, args: []u32) Error!u64 {
@@ -1763,6 +1779,7 @@ fn UnsafeAccess(comptime k: Kind) type {
         fn putObj(vm: *Vm, _: *Thread, args: []u32) Error!u64 {
             const p: *align(1) T = @ptrCast(unsafeAddr(vm, ref(args, 1), long(args, 2)));
             p.* = value(args, 4);
+            if (k == .ref) unsafeBarrier(vm, ref(args, 1), long(args, 2), .from(args[4]));
             return 0;
         }
         // (this, long address[, value])
@@ -1829,7 +1846,7 @@ fn cpGetMemberRefInfo(vm: *Vm, t: *Thread, args: []u32) Error!u64 {
     std.mem.replaceScalar(u8, owner, '/', '.');
     for ([_][]const u8{ owner, vm.str(info.name), vm.str(info.desc) }, 0..) |part, k| {
         const s = try vm.newString(t, part);
-        vm.heap.arrayData(u32, vm.handle(h))[k] = s.raw();
+        vm.heap.arraySetRef(vm.handle(h), k, s.raw());
     }
     return retRef(vm.handle(h));
 }

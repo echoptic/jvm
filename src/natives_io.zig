@@ -509,7 +509,7 @@ fn ufsList(vm: *Vm, t: *Thread, args: []u32) Error!u64 {
     defer vm.popHandles(h);
     for (names.items, 0..) |n, i| {
         const s = try vm.newString(t, n);
-        vm.heap.arrayData(u32, vm.handle(h))[i] = s.raw();
+        vm.heap.arraySetRef(vm.handle(h), i, s.raw());
     }
     return retRef(vm.handle(h));
 }
@@ -575,7 +575,7 @@ fn processEnviron(vm: *Vm, t: *Thread, _: []u32) Error!u64 {
         for ([2][]const u8{ kv[0..eq], kv[eq + 1 ..] }) |part| {
             const arr = try vm.newPrimitiveArray(t, .byte, @intCast(part.len));
             @memcpy(vm.heap.arrayData(u8, arr), part);
-            vm.heap.arrayData(u32, vm.handle(h))[i] = arr.raw();
+            vm.heap.arraySetRef(vm.handle(h), i, arr.raw());
             i += 1;
         }
     }

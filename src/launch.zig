@@ -16,6 +16,7 @@ pub const Config = struct {
     jar: bool = false,
     rt_path: ?[]const u8 = null,
     verbose_gc: bool = false,
+    verify_gc: bool = false,
     verbose_class: bool = false,
     prof: bool = false,
     /// -Dkey=value pairs, applied after the built-in properties.
@@ -34,6 +35,14 @@ pub const Config = struct {
             // Bytes, as for HotSpot; one slot is 4 bytes.
             const bytes = parseSize(opt[4..]) orelse return error.BadOption;
             cfg.vm.stack_slots = @intCast(@min(bytes / 4, std.math.maxInt(u32)));
+        } else if (std.mem.startsWith(u8, opt, "-Xmn")) {
+            cfg.vm.nursery = parseSize(opt[4..]) orelse return error.BadOption;
+        } else if (std.mem.eql(u8, opt, "-XX:-UseGenerationalGC")) {
+            cfg.vm.nursery = 0;
+        } else if (std.mem.eql(u8, opt, "-XX:+UseGenerationalGC")) {
+            cfg.vm.nursery = null;
+        } else if (std.mem.eql(u8, opt, "-XX:+VerifyBeforeGC")) {
+            cfg.verify_gc = true;
         } else if (std.mem.eql(u8, opt, "-verbose:gc")) {
             cfg.verbose_gc = true;
         } else if (std.mem.eql(u8, opt, "-verbose:class")) {
@@ -79,6 +88,7 @@ pub fn createVm(gpa: Allocator, meta: Allocator, io: Io, cfg: *const Config, rt_
     const vm = try Vm.create(gpa, meta, io, cfg.vm);
     errdefer vm.destroy();
     vm.heap.verbose = cfg.verbose_gc;
+    vm.heap.verify = cfg.verify_gc;
     vm.verbose_class = cfg.verbose_class;
     if (cfg.prof) @import("prof.zig").start(vm);
     vm.main_class_path = cfg.class_path;
@@ -186,7 +196,7 @@ pub fn runMain(vm: *Vm, main_class: []const u8, jar: bool, program_args: []const
         defer vm.popHandles(h);
         for (program_args, 0..) |a, k| {
             const s = vm.newString(t, a) catch |e| break :blk e;
-            vm.heap.arrayData(u32, vm.handle(h))[k] = s.raw();
+            vm.heap.arraySetRef(vm.handle(h), k, s.raw());
         }
         vm.initClass(t, cid) catch |e| break :blk e;
         _ = vm.call(t, m, &.{.{ .ref = vm.handle(h) }}) catch |e| break :blk e;
@@ -265,13 +275,15 @@ pub fn reportFatal(vm: *Vm, what: []const u8, err: anyerror) void {
 
 pub fn printMemoryReport(vm: *Vm, meta_bytes: usize) void {
     std.debug.print(
-        \\[memory: heap {d}K live+garbage after {d} GCs | {d} classes, {d} methods, metadata {d}K |
+        \\[memory: heap {d}K live+garbage after {d} minor + {d} full GCs | {d} classes, {d} methods, metadata {d}K |
         \\ string pool {d}K | {d} java.lang.String literals interned]
+        \\[GC time: minor {d} ms, full {d} ms]
         \\
     , .{
-        vm.heap.top * 4 / 1024, vm.heap.gc_count,
+        vm.heap.top * 4 / 1024, vm.heap.minor_count, vm.heap.gc_count,
         vm.classes.items.len,   vm.methods.items.len,
         meta_bytes / 1024,      vm.strings.bytesUsed() / 1024,
         vm.interned.items.len,
+        vm.heap.minor_ns / 1_000_000, vm.heap.full_ns / 1_000_000,
     });
 }

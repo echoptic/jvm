@@ -884,7 +884,7 @@ const Fns = struct {
         if (v != .null and !vm.isAssignable(vm.heap.classOf(v), vm.class(vm.heap.classOf(r)).component)) {
             return fail(vm.throwFmt(&vm.thread, "java/lang/ArrayStoreException", "{f}", .{@import("interp.zig").dotted(vm, vm.heap.classOf(v))}));
         }
-        vm.heap.arrayData(u32, r)[@intCast(index)] = v.raw();
+        vm.heap.arraySetRef(r, @intCast(index), v.raw());
     }
 
     pub const GetPrimitiveArrayCritical = getCritical;

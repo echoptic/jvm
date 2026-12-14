@@ -59,7 +59,7 @@ How it fits together:
 |---|---|---|
 | Operand stack / local slot | `u32`; `long`/`double` use two slots (low word first), as the JVMS describes | 4 B + 1 bit |
 | Reference (everywhere: stack, fields, arrays, statics) | compressed pointer: word index into the heap (`Ref = enum(u32)`), 0 = null, addresses 16 GiB | 4 B |
-| Object header | `bitpack struct(u32)`: 29-bit compressed class pointer, **1 GC mark bit**, 2-bit identity-hash state | 4 B |
+| Object header | `bitpack struct(u32)`: 29-bit compressed class pointer, **1 GC mark bit** (also "remembered" between collections), 2-bit identity-hash state | 4 B |
 | `java.lang.Object` instance | header only | 4 B |
 | Array | header + length + packed elements (`byte[]`/`boolean[]` 1 B, `char[]`/`short[]` 2 B) | 8 B + data |
 | Instance fields | packed largest-first at byte granularity after the superclass's fields, so only the object's tail is padded | |
@@ -87,26 +87,52 @@ nothing.
 
 ### Garbage collector
 
-Stop-the-world, non-generational sliding **mark-compact**
-(`src/Heap.zig`). Allocation is a bump pointer into one lazily committed
+Stop-the-world sliding **mark-compact** (`src/Heap.zig`), **generational**
+by default. Allocation is a bump pointer into one lazily committed
 reservation (`-Xmx`), and the order of objects is preserved.
+
+A collection:
 
 1. **Mark**: the header mark bit, with an explicit gray stack.
 2. **Compute forwarding** without storing anything in objects. A side table
    built only during the collection keeps, per 64-word block, the new address
    of the block start and a 64-bit live-word bitmap (Compressor style):
    `forward(a) = base[a/64] + popcount(live & below(a)) + popcount(grew & below(a))`.
-   That's 20 bytes per 256 bytes of heap, freed after the collection.
+   That's 20 bytes per 256 bytes of collected heap, freed afterwards.
 3. **Update** roots and fields.
 4. **Slide** objects down. A hashed object that moves gets its old hash
    appended (`hash = moved`). Space for it is reserved only when the object
    moves strictly downward, which guarantees no overwrite.
 
-Afterwards the unused tail is returned to the OS with `madvise(DONTNEED)`,
-so RSS follows the live set. GC runs only at **safepoints** (allocation and
-invoke bytecodes). Zig code may therefore hold raw `Ref`s freely between
-them. Only natives that call back into Java keep refs in handles or re-read
-their GC-updated argument slots.
+**Generations** ("sticky mark bits"): everything allocated since the last
+collection is the young generation, `[young_start, top)`. A **minor**
+collection runs the same four steps over just that range: it marks young
+objects reachable from the roots and from *remembered* old objects (old
+objects are not traced), then slides the survivors down onto the end of the
+old generation. Every survivor is promoted in place, so nothing is copied
+twice and allocation order is kept. A **full** collection (the same code over
+the whole heap) runs when the old generation outgrows twice its size after
+the last full collection, or on `System.gc()`.
+
+- **Write barrier**: storing a young reference into an old object adds that
+  object to the remembered list once. Outside a collection an old object's
+  mark bit means "remembered", so the barrier costs no memory per object;
+  the header stays 4 bytes. Every reference store goes through it:
+  `putfield`/`aastore` (a separate quickened `put_ref` keeps it off int
+  stores), `Unsafe` puts and CAS, `System.arraycopy`, reflection, JNI.
+- **Young size** follows the old generation (half of it), from 2 MB up to
+  `-Xmn` (default: an eighth of `-Xmx`, at most 32 MB), so small programs
+  stay small.
+- `-XX:-UseGenerationalGC` turns generations off (every collection is
+  full, as before). `-XX:+VerifyBeforeGC` checks before every minor
+  collection that each old object referring to a young one is remembered,
+  which finds a missing barrier.
+
+Afterwards the unused tail (past the next young generation) is returned to
+the OS with `madvise(DONTNEED)`, so RSS follows the live set. GC runs only at
+**safepoints** (allocation and invoke bytecodes). Zig code may therefore
+hold raw `Ref`s freely between them. Only natives that call back into Java
+keep refs in handles or re-read their GC-updated argument slots.
 
 ## Zig master features used
 
@@ -143,7 +169,7 @@ their GC-updated argument slots.
 | `src/natives_net.zig` | `sun.nio.ch` (channels, selectors via epoll, file channels) and classic `java.net` sockets, IPv4 |
 | `src/natives_mgmt.zig` | `java.lang.management` / `sun.management` |
 | `src/natives_process.zig` | `java.lang.UNIXProcess` (fork/exec, waitpid) |
-| `src/Heap.zig` | heap, object access, mark-compact GC |
+| `src/Heap.zig` | heap, object access, generational mark-compact GC, write barrier |
 | `src/types.zig` | `Ref`, `ClassId`, `Header`, `Kind` |
 
 ## Running Forge / modded Minecraft servers
@@ -156,13 +182,14 @@ reflection-heavy event buses):
 cd server && jvm8 -rt /path/to/rt.jar -Xmx6g -jar forge-1.7.10-...-universal.jar nogui
 ```
 
-Measured on 4 cores: GTNH reaches "Done" after about 8.3 minutes (mod
+Measured on 4 cores: GTNH reaches "Done" after about 7.2 minutes (mod
 loading is pure interpretation; about 20% of it is class loading, most of
-that in the mods' ASM transformers, and 8% is GC), creates and reloads
+that in the mods' ASM transformers, and under 3% is GC), creates and reloads
 worlds, accepts FML clients (handshake, registry sync, chunks, keep-alives),
-and stops cleanly saving every dimension. Peak RSS is about 2.2-2.4 GB. The server falls behind
-("Can't keep up") mainly while generating chunks: 3 warnings in a 60 s
-session with one player on an existing world.
+and stops cleanly saving every dimension. Peak RSS is about 2.1 GB. The server falls behind
+("Can't keep up") while chunks generate around a joining player: in a 300 s
+session with one bot player it ran about 2 minutes behind in total. That is
+interpretation speed, not GC (the longest GC pause in that session was 30 ms).
 
 ## Current limits
 
@@ -219,6 +246,21 @@ Startup does little work up front: jars are memory-mapped and indexed in
 place (`ZipIndex.zig`: one u32 per entry, no names copied), boot classes are
 inflated straight from the mapping, natives are bound only for classes that
 have any, and lambdas are spun natively instead of through LambdaForms.
+
+Generational vs. full-only collection (`-XX:-UseGenerationalGC`), same
+build, 4 cores:
+
+| | full-only | generational |
+|---|---|---|
+| GTNH startup to "Done" | 483 s, 72 full GCs, 38.8 s GC, pauses up to 1.7 s | 429 s, 865 minor + 11 full GCs, 11.0 s GC |
+| GTNH peak RSS (startup) | 2395 MB | 2066 MB |
+| GTNH, 300 s in game, one player | 2 full GCs, 3.5 s GC, max pause 1.8 s, peak 2832 MB | 80 minor GCs, 0.7 s GC, max pause 30 ms, peak 2150 MB |
+| GcBench (`-Xmx1g`, 114 MB live + churn) | 9.96 s, 1.78 s GC, max pause 256 ms, 259 MB | 8.52 s, 0.63 s GC, max pause 202 ms, 157 MB |
+| Bench (micro-benchmarks) | 426 ms, 23 MB | 428 ms, 26 MB |
+
+Minor pauses in GTNH: median 4-7 ms, p99 33-42 ms. The remaining long
+pauses are the full collections while the old generation grows during
+startup (11 of them, the largest 1.6 s).
 
 What made the difference, found with `perf`:
 

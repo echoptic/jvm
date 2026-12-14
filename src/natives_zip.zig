@@ -312,7 +312,7 @@ fn jarGetMetaInfEntryNames(vm: *Vm, t: *Thread, args: []u32) Error!u64 {
         const name = ZipIndex.nameAt(idx.cen, off);
         if (isMetaInf(name)) {
             const s = try vm.newString(t, name);
-            vm.heap.arrayData(u32, vm.handle(h))[i] = s.raw();
+            vm.heap.arraySetRef(vm.handle(h), i, s.raw());
             i += 1;
         }
     }

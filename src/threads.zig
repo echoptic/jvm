@@ -230,11 +230,11 @@ fn dumpThreads(vm: *Vm, t: *Thread, args: []u32) Error!u64 {
                 const f = x.frames.items[k];
                 if (f.method.hidden or f.method.poly != .none) continue;
                 const ste = try natives.newStackTraceElement(vm, t, f.method, f.pc);
-                vm.heap.arrayData(u32, vm.handle(arr_h))[j] = ste.raw();
+                vm.heap.arraySetRef(vm.handle(arr_h), j, ste.raw());
                 j += 1;
             }
         }
-        vm.heap.arrayData(u32, vm.handle(res_h))[i] = vm.handle(arr_h).raw();
+        vm.heap.arraySetRef(vm.handle(res_h), i, vm.handle(arr_h).raw());
         vm.popHandles(arr_h);
     }
     return retRef(vm.handle(res_h));
@@ -538,7 +538,7 @@ fn unpark(vm: *Vm, _: *Thread, args: []u32) Error!u64 {
 fn getThreads(vm: *Vm, t: *Thread, _: []u32) Error!u64 {
     const ac = vm.loadClassByName("[Ljava/lang/Thread;") catch return error.InternalError;
     const arr = try vm.newArray(t, ac, @intCast(vm.threads.items.len));
-    for (vm.threads.items, 0..) |x, i| vm.heap.arrayData(u32, arr)[i] = x.java_thread.raw();
+    for (vm.threads.items, 0..) |x, i| vm.heap.arraySetRef(arr, i, x.java_thread.raw());
     return retRef(arr);
 }
 

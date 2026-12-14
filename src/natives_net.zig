@@ -736,7 +736,7 @@ fn accept0(vm: *Vm, t: *Thread, args: []u32) Error!u64 {
     };
     vm.heap.set(i32, ref(args, 2), try fdOffset(vm), fd);
     const isa = try newSocketAddress(vm, t, &sa);
-    vm.heap.arrayData(u32, ref(args, 3))[0] = @backingInt(isa);
+    vm.heap.arraySetRef(ref(args, 3), 0, @backingInt(isa));
     return 1;
 }
 
@@ -917,7 +917,7 @@ fn lookupAllHostAddr(vm: *Vm, t: *Thread, args: []u32) Error!u64 {
     defer vm.popHandles(arr_h);
     for (found.items, 0..) |ip, i| {
         const ia = try newInet4(vm, t, host, ip);
-        vm.heap.arrayData(u32, vm.handle(arr_h))[i] = @backingInt(ia);
+        vm.heap.arraySetRef(vm.handle(arr_h), i, @backingInt(ia));
     }
     return retRef(vm.handle(arr_h));
 }
@@ -1032,7 +1032,7 @@ fn buildInterfaces(vm: *Vm, t: *Thread, list: []const Iface) Error!Ref {
         var k: usize = 0;
         for (list) |*it| if (std.mem.eql(u8, it.name[0..it.name_len], name)) {
             const ia_h = try vm.pushHandle(try newInet4(vm, t, null, it.addr));
-            vm.heap.arrayData(u32, vm.handle(addrs_h))[k] = @backingInt(vm.handle(ia_h));
+            vm.heap.arraySetRef(vm.handle(addrs_h), k, @backingInt(vm.handle(ia_h)));
             const b_h = try vm.pushHandle(try vm.newObject(t, iac));
             vm.heap.setRef(vm.handle(b_h), off_address, vm.handle(ia_h));
             vm.heap.set(i16, vm.handle(b_h), off_mask, it.mask_len);
@@ -1040,7 +1040,7 @@ fn buildInterfaces(vm: *Vm, t: *Thread, list: []const Iface) Error!Ref {
                 const bc_ref = try newInet4(vm, t, null, bc);
                 vm.heap.setRef(vm.handle(b_h), off_broadcast, bc_ref);
             }
-            vm.heap.arrayData(u32, vm.handle(binds_h))[k] = @backingInt(vm.handle(b_h));
+            vm.heap.arraySetRef(vm.handle(binds_h), k, @backingInt(vm.handle(b_h)));
             k += 1;
         };
         const name_h = try vm.pushHandle(try vm.newString(t, name));
@@ -1050,7 +1050,7 @@ fn buildInterfaces(vm: *Vm, t: *Thread, list: []const Iface) Error!Ref {
         vm.heap.setRef(nif, off_display, vm.handle(name_h));
         vm.heap.setRef(nif, off_bindings, vm.handle(binds_h));
         vm.heap.setRef(nif, off_childs, try vm.newArray(t, nif_arr_c, 0));
-        vm.heap.arrayData(u32, vm.handle(result_h))[ni] = @backingInt(vm.handle(nif_h));
+        vm.heap.arraySetRef(vm.handle(result_h), ni, @backingInt(vm.handle(nif_h)));
     }
     return vm.handle(result_h);
 }

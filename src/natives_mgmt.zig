@@ -184,7 +184,7 @@ fn memoryUsage(vm: *Vm, t: *Thread, args: []u32) Error!u64 {
 fn threads(vm: *Vm, t: *Thread, _: []u32) Error!u64 {
     const ac = vm.loadClassByName("[Ljava/lang/Thread;") catch return error.InternalError;
     const arr = try vm.newArray(t, ac, 1);
-    vm.heap.arrayData(u32, arr)[0] = @backingInt(t.java_thread);
+    vm.heap.arraySetRef(arr, 0, @backingInt(t.java_thread));
     return retRef(arr);
 }
 

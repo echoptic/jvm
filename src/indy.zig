@@ -71,6 +71,7 @@ pub fn invokeDynamic(vm: *Vm, t: *Thread, cls: *Vm.Class, idx: u16, sp: u32) Err
             },
             else => {
                 vm.heap.set(u32, obj, c.offset, t.slots[slot]);
+                if (c.kind == .ref) vm.heap.barrier(obj, .from(t.slots[slot]));
                 slot += 1;
             },
         }

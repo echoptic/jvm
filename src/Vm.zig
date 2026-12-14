@@ -337,6 +337,9 @@ pub const WellKnown = struct {
 pub const Options = struct {
     max_heap: usize = 256 << 20,
     initial_heap: usize = 8 << 20,
+    /// Young generation size (-Xmn); null: Heap.defaultNursery, 0: not
+    /// generational.
+    nursery: ?usize = null,
     stack_slots: u32 = 256 * 1024,
 };
 
@@ -353,7 +356,11 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, opts: Options) !*Vm {
         .io = io,
         .strings = strings,
         .class_path = .init(gpa, io),
-        .heap = try .init(.{ .max_bytes = opts.max_heap, .initial_bytes = opts.initial_heap }),
+        .heap = try .init(.{
+            .max_bytes = opts.max_heap,
+            .initial_bytes = opts.initial_heap,
+            .nursery_bytes = opts.nursery orelse Heap.defaultNursery(opts.max_heap),
+        }),
         .thread = .{ .slots = slots, .tags = try Thread.allocTags(nslots) },
         .names = undefined,
         .attr_names = undefined,

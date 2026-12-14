@@ -277,6 +277,8 @@ const Quick = struct {
     const a0_get_i32 = 0xd6;
     const a0_get_i16 = 0xdb;
     const a0_fuse = 0x0b;
+    /// putfield of a reference (with the write barrier).
+    const put_ref = 0xdc;
 
     fn get(k: Kind) u8 {
         return switch (k) {
@@ -295,7 +297,8 @@ const Quick = struct {
             .boolean => put_bool,
             .byte => put_u8,
             .char, .short => put_u16,
-            .int, .float, .ref => put_i32,
+            .int, .float => put_i32,
+            .ref => put_ref,
             .long, .double => put_i64,
             .void => unreachable,
         };
@@ -367,7 +370,8 @@ fn classify(m: *Method) Method.Shape {
     // aload_0; xload_1; putfield; return
     if (c.len == 6 and c[5] == 0xb1) {
         const load_ok = switch (c[2]) {
-            Quick.put_i32 => c[1] == 0x1b or c[1] == 0x22 or c[1] == 0x2b, // iload_1, fload_1, aload_1
+            Quick.put_i32 => c[1] == 0x1b or c[1] == 0x22, // iload_1, fload_1
+            Quick.put_ref => c[1] == 0x2b, // aload_1
             Quick.put_u8, Quick.put_bool, Quick.put_u16 => c[1] == 0x1b,
             Quick.put_i64 => c[1] == 0x1f or c[1] == 0x27, // lload_1, dload_1
             0xb5 => return .unknown,
@@ -642,7 +646,7 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
                         if (!vm.isAssignable(heap.classOf(val), elem_class))
                             return vm.throwFmt(t, "java/lang/ArrayStoreException", "{f}", .{dotted(vm, heap.classOf(val))});
                     }
-                    heap.arrayData(u32, arr)[i] = v;
+                    heap.arraySetRef(arr, i, v);
                 },
                 0x54 => {
                     // boolean[] stores only the low bit.
@@ -1217,7 +1221,8 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
                 .boolean => heap.set(u8, obj, f.offset, @as(u8, @truncate(v)) & 1),
                 .byte => heap.set(u8, obj, f.offset, @truncate(v)),
                 .char, .short => heap.set(u16, obj, f.offset, @truncate(v)),
-                .int, .float, .ref => heap.set(u32, obj, f.offset, v),
+                .int, .float => heap.set(u32, obj, f.offset, v),
+                .ref => heap.setRef(obj, f.offset, .from(v)),
                 .long, .double => heap.set(u64, obj, f.offset, getLong(rg, sp - 2)),
                 .void => unreachable,
             }
@@ -1309,6 +1314,7 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
                     const v = s[base + 1];
                     switch (target.shape_op) {
                         Quick.put_i32 => heap.set(u32, obj, off, v),
+                        Quick.put_ref => heap.setRef(obj, off, .from(v)),
                         Quick.put_u8 => heap.set(u8, obj, off, @truncate(v)),
                         Quick.put_bool => heap.set(u8, obj, off, @as(u8, @truncate(v)) & 1),
                         Quick.put_u16 => heap.set(u16, obj, off, @truncate(v)),
@@ -1530,7 +1536,7 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             continue :dispatch code[pc];
         },
         // ---- quickened putfield: objectref, value ->
-        Quick.put_i32, Quick.put_u8, Quick.put_bool, Quick.put_u16 => |op| {
+        Quick.put_i32, Quick.put_ref, Quick.put_u8, Quick.put_bool, Quick.put_u16 => |op| {
             const obj: Ref = .from(s[sp - 2]);
             if (obj == .null) {
                 sync(t, fi, pc, sp);
@@ -1540,6 +1546,7 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             const v = s[sp - 1];
             switch (op) {
                 Quick.put_i32 => heap.set(u32, obj, off, v),
+                Quick.put_ref => heap.setRef(obj, off, .from(v)),
                 Quick.put_u8 => heap.set(u8, obj, off, @truncate(v)),
                 Quick.put_bool => heap.set(u8, obj, off, @as(u8, @truncate(v)) & 1),
                 Quick.put_u16 => heap.set(u16, obj, off, @truncate(v)),
@@ -1581,7 +1588,7 @@ fn multiArray(vm: *Vm, t: *Thread, ac: types.ClassId, counts: []const u32) Error
         // Allocation never triggers GC, so `arr` stays valid.
         for (0..@intCast(len)) |i| {
             const sub = try multiArray(vm, t, comp, counts[1..]);
-            vm.heap.arrayData(u32, arr)[i] = sub.raw();
+            vm.heap.arraySetRef(arr, i, sub.raw());
         }
     }
     return arr;
