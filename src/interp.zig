@@ -434,6 +434,8 @@ fn quickenInvoke(vm: *Vm, cls: *Vm.Class, ip: [*]u8, op: u8, method: *Method, ta
 
 /// Interpret the top frame until it calls, returns, or throws.
 fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
+    // `inline` prongs are instantiated per opcode.
+    @setEvalBranchQuota(10_000);
     // The current frame's registers. Calls and returns between interpreted
     // methods switch them in place instead of leaving this function.
     var fi = t.frames.items.len - 1;
@@ -470,25 +472,25 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             ip += 1;
             continue :dispatch ip[0];
         },
-        0x02...0x08 => |op| { // iconst_m1..iconst_5
+        inline 0x02...0x08 => |op| { // iconst_m1..iconst_5
             putInt(rg, sp, u32of(@as(i32, op) - 3));
             sp += 1;
             ip += 1;
             continue :dispatch ip[0];
         },
-        0x09, 0x0a => |op| { // lconst_0/1
+        inline 0x09, 0x0a => |op| { // lconst_0/1
             putLong(rg, sp, op - 0x09);
             sp += 2;
             ip += 1;
             continue :dispatch ip[0];
         },
-        0x0b...0x0d => |op| { // fconst_0..2
+        inline 0x0b...0x0d => |op| { // fconst_0..2
             putInt(rg, sp, bits32(@floatFromInt(op - 0x0b)));
             sp += 1;
             ip += 1;
             continue :dispatch ip[0];
         },
-        0x0e, 0x0f => |op| { // dconst_0/1
+        inline 0x0e, 0x0f => |op| { // dconst_0/1
             putLong(rg, sp, bits64(@floatFromInt(op - 0x0e)));
             sp += 2;
             ip += 1;
@@ -549,25 +551,25 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             ip += 2;
             continue :dispatch ip[0];
         },
-        0x1a...0x1d => |op| { // iload_n
+        inline 0x1a...0x1d => |op| { // iload_n
             putInt(rg, sp, s[lp + op - 0x1a]);
             sp += 1;
             ip += 1;
             continue :dispatch ip[0];
         },
-        0x1e...0x21 => |op| { // lload_n
+        inline 0x1e...0x21 => |op| { // lload_n
             putLong(rg, sp, getLong(rg, lp + op - 0x1e));
             sp += 2;
             ip += 1;
             continue :dispatch ip[0];
         },
-        0x22...0x25 => |op| { // fload_n
+        inline 0x22...0x25 => |op| { // fload_n
             putInt(rg, sp, s[lp + op - 0x22]);
             sp += 1;
             ip += 1;
             continue :dispatch ip[0];
         },
-        0x26...0x29 => |op| { // dload_n
+        inline 0x26...0x29 => |op| { // dload_n
             putLong(rg, sp, getLong(rg, lp + op - 0x26));
             sp += 2;
             ip += 1;
@@ -584,13 +586,13 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             ip += 1;
             continue :dispatch ip[0];
         },
-        0x2b...0x2d => |op| { // aload_n
+        inline 0x2b...0x2d => |op| { // aload_n
             copySlot(rg, sp, lp + op - 0x2a);
             sp += 1;
             ip += 1;
             continue :dispatch ip[0];
         },
-        0x2e...0x35 => |op| { // xaload
+        inline 0x2e...0x35 => |op| { // xaload
             const arr: Ref = .from(s[sp - 2]);
             const index = i32of(s[sp - 1]);
             const i: u32 = @bitCast(index);
@@ -636,37 +638,37 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             ip += 2;
             continue :dispatch ip[0];
         },
-        0x3b...0x3e => |op| { // istore_n
+        inline 0x3b...0x3e => |op| { // istore_n
             sp -= 1;
             putInt(rg, lp + op - 0x3b, s[sp]);
             ip += 1;
             continue :dispatch ip[0];
         },
-        0x3f...0x42 => |op| { // lstore_n
+        inline 0x3f...0x42 => |op| { // lstore_n
             sp -= 2;
             putLong(rg, lp + op - 0x3f, getLong(rg, sp));
             ip += 1;
             continue :dispatch ip[0];
         },
-        0x43...0x46 => |op| { // fstore_n
+        inline 0x43...0x46 => |op| { // fstore_n
             sp -= 1;
             putInt(rg, lp + op - 0x43, s[sp]);
             ip += 1;
             continue :dispatch ip[0];
         },
-        0x47...0x4a => |op| { // dstore_n
+        inline 0x47...0x4a => |op| { // dstore_n
             sp -= 2;
             putLong(rg, lp + op - 0x47, getLong(rg, sp));
             ip += 1;
             continue :dispatch ip[0];
         },
-        0x4b...0x4e => |op| { // astore_n
+        inline 0x4b...0x4e => |op| { // astore_n
             sp -= 1;
             copySlot(rg, lp + op - 0x4b, sp);
             ip += 1;
             continue :dispatch ip[0];
         },
-        0x4f...0x56 => |op| { // xastore
+        inline 0x4f...0x56 => |op| { // xastore
             const wide = op == 0x50 or op == 0x52;
             const vslots: u32 = if (wide) 2 else 1;
             const arr: Ref = .from(s[sp - vslots - 2]);
@@ -772,7 +774,7 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             continue :dispatch ip[0];
         },
         // ---- int arithmetic
-        0x60, 0x64, 0x68, 0x7e, 0x80, 0x82, 0x78, 0x7a, 0x7c => |op| {
+        inline 0x60, 0x64, 0x68, 0x7e, 0x80, 0x82, 0x78, 0x7a, 0x7c => |op| {
             const b = i32of(s[sp - 1]);
             const a = i32of(s[sp - 2]);
             const sh: u5 = @truncate(@as(u32, @bitCast(b)));
@@ -793,7 +795,7 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             ip += 1;
             continue :dispatch ip[0];
         },
-        0x6c, 0x70 => |op| { // idiv, irem
+        inline 0x6c, 0x70 => |op| { // idiv, irem
             const b = i32of(s[sp - 1]);
             const a = i32of(s[sp - 2]);
             if (b == 0) {
@@ -814,7 +816,7 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             continue :dispatch ip[0];
         },
         // ---- long arithmetic
-        0x61, 0x65, 0x69, 0x7f, 0x81, 0x83 => |op| {
+        inline 0x61, 0x65, 0x69, 0x7f, 0x81, 0x83 => |op| {
             const b: i64 = @bitCast(getLong(rg, sp - 2));
             const a: i64 = @bitCast(getLong(rg, sp - 4));
             const r: i64 = switch (op) {
@@ -831,7 +833,7 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             ip += 1;
             continue :dispatch ip[0];
         },
-        0x6d, 0x71 => |op| { // ldiv, lrem
+        inline 0x6d, 0x71 => |op| { // ldiv, lrem
             const b: i64 = @bitCast(getLong(rg, sp - 2));
             const a: i64 = @bitCast(getLong(rg, sp - 4));
             if (b == 0) {
@@ -852,7 +854,7 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             ip += 1;
             continue :dispatch ip[0];
         },
-        0x79, 0x7b, 0x7d => |op| { // lshl, lshr, lushr (shift count is an int)
+        inline 0x79, 0x7b, 0x7d => |op| { // lshl, lshr, lushr (shift count is an int)
             const sh: u6 = @truncate(s[sp - 1]);
             const a = getLong(rg, sp - 3);
             const r: u64 = switch (op) {
@@ -867,7 +869,7 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             continue :dispatch ip[0];
         },
         // ---- float arithmetic
-        0x62, 0x66, 0x6a, 0x6e, 0x72 => |op| {
+        inline 0x62, 0x66, 0x6a, 0x6e, 0x72 => |op| {
             const b = f32of(s[sp - 1]);
             const a = f32of(s[sp - 2]);
             const r: f32 = switch (op) {
@@ -889,7 +891,7 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             continue :dispatch ip[0];
         },
         // ---- double arithmetic
-        0x63, 0x67, 0x6b, 0x6f, 0x73 => |op| {
+        inline 0x63, 0x67, 0x6b, 0x6f, 0x73 => |op| {
             const b = f64of(getLong(rg, sp - 2));
             const a = f64of(getLong(rg, sp - 4));
             const r: f64 = switch (op) {
@@ -1012,7 +1014,7 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             ip += 1;
             continue :dispatch ip[0];
         },
-        0x95, 0x96 => |op| { // fcmpl, fcmpg
+        inline 0x95, 0x96 => |op| { // fcmpl, fcmpg
             const b = f32of(s[sp - 1]);
             const a = f32of(s[sp - 2]);
             sp -= 1;
@@ -1020,7 +1022,7 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             ip += 1;
             continue :dispatch ip[0];
         },
-        0x97, 0x98 => |op| { // dcmpl, dcmpg
+        inline 0x97, 0x98 => |op| { // dcmpl, dcmpg
             const b = f64of(getLong(rg, sp - 2));
             const a = f64of(getLong(rg, sp - 4));
             sp -= 3;
@@ -1029,7 +1031,7 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             continue :dispatch ip[0];
         },
         // ---- branches
-        0x99...0x9e => |op| { // if<cond>
+        inline 0x99...0x9e => |op| { // if<cond>
             sp -= 1;
             const v = i32of(s[sp]);
             const taken = switch (op) {
@@ -1051,7 +1053,7 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             } else ip += 3;
             continue :dispatch ip[0];
         },
-        0x9f...0xa4 => |op| { // if_icmp<cond>
+        inline 0x9f...0xa4 => |op| { // if_icmp<cond>
             sp -= 2;
             const a = i32of(s[sp]);
             const b = i32of(s[sp + 1]);
@@ -1074,7 +1076,7 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             } else ip += 3;
             continue :dispatch ip[0];
         },
-        0xa5, 0xa6 => |op| { // if_acmpeq/ne
+        inline 0xa5, 0xa6 => |op| { // if_acmpeq/ne
             sp -= 2;
             const eq = s[sp] == s[sp + 1];
             const taken = if (op == 0xa5) eq else !eq;
@@ -1088,7 +1090,7 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             } else ip += 3;
             continue :dispatch ip[0];
         },
-        0xc6, 0xc7 => |op| { // ifnull, ifnonnull
+        inline 0xc6, 0xc7 => |op| { // ifnull, ifnonnull
             sp -= 1;
             const is_null = s[sp] == 0;
             const taken = if (op == 0xc6) is_null else !is_null;
@@ -1165,7 +1167,7 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             continue :dispatch ip[0];
         },
         // ---- returns
-        0xac...0xb1 => |op| {
+        inline 0xac...0xb1 => |op| {
             const ret_slots: u32 = switch (op) {
                 0xad, 0xaf => 2,
                 0xb1 => 0,
@@ -1339,7 +1341,7 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             call_base = base;
             continue :dispatch Quick.call;
         },
-        Quick.invokespecial, Quick.invokestatic => |op| {
+        inline Quick.invokespecial, Quick.invokestatic => |op| {
             const ic = &cls.ics.items[Quick.offsetp(ip)];
             const base = sp - ic.arg_slots;
             if (op == Quick.invokespecial and s[base] == 0) {
@@ -1588,7 +1590,7 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             continue :dispatch ip[0];
         },
         // ---- quickened getfield: objectref -> value
-        Quick.get_i32, Quick.get_ref, Quick.get_i64, Quick.get_i8, Quick.get_u16, Quick.get_i16 => |op| {
+        inline Quick.get_i32, Quick.get_ref, Quick.get_i64, Quick.get_i8, Quick.get_u16, Quick.get_i16 => |op| {
             const obj: Ref = .from(s[sp - 1]);
             if (obj == .null) {
                 sync(t, fi, pcOf(code, ip), sp);
@@ -1611,7 +1613,7 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             continue :dispatch ip[0];
         },
         // ---- aload_0 + quickened getfield
-        Quick.a0_get_i32...Quick.a0_get_i16 => |op| {
+        inline Quick.a0_get_i32...Quick.a0_get_i16 => |op| {
             const obj: Ref = .from(s[lp]);
             if (obj == .null) { // run them apart: the getfield throws at its own pc
                 copySlot(rg, sp, lp);
@@ -1637,7 +1639,7 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             continue :dispatch ip[0];
         },
         // ---- quickened putfield: objectref, value ->
-        Quick.put_i32, Quick.put_ref, Quick.put_u8, Quick.put_bool, Quick.put_u16 => |op| {
+        inline Quick.put_i32, Quick.put_ref, Quick.put_u8, Quick.put_bool, Quick.put_u16 => |op| {
             const obj: Ref = .from(s[sp - 2]);
             if (obj == .null) {
                 sync(t, fi, pcOf(code, ip), sp);
