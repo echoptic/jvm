@@ -182,14 +182,15 @@ reflection-heavy event buses):
 cd server && jvm8 -rt /path/to/rt.jar -Xmx6g -jar forge-1.7.10-...-universal.jar nogui
 ```
 
-Measured on 4 cores: GTNH reaches "Done" after about 7.2 minutes (mod
-loading is pure interpretation; about 20% of it is class loading, most of
-that in the mods' ASM transformers, and under 3% is GC), creates and reloads
-worlds, accepts FML clients (handshake, registry sync, chunks, keep-alives),
-and stops cleanly saving every dimension. Peak RSS is about 2.1 GB. The server falls behind
-("Can't keep up") while chunks generate around a joining player: in a 300 s
-session with one bot player it ran about 2 minutes behind in total. That is
-interpretation speed, not GC (the longest GC pause in that session was 30 ms).
+Measured on 4 cores: GTNH reaches "Done" after about 5 minutes (mod
+loading is pure interpretation, 85% of the time in the interpreter loop and
+under 4% in GC), creates and reloads worlds, accepts FML clients (handshake,
+registry sync, chunks, keep-alives), and stops cleanly saving every
+dimension. Peak RSS is about 2.1 GB. In a 300 s session with one bot player
+the server falls behind ("Can't keep up") only while chunks generate around
+the joining player (35 s behind in total, all in the first 90 s) and then
+keeps up at 20 ticks per second. The longest GC pause in that session was
+34 ms.
 
 ## Current limits
 
@@ -219,9 +220,81 @@ interpretation speed, not GC (the longest GC pause in that session was 30 ms).
   (`java.lang.invoke`) work fully, as on HotSpot.
 - Weak/soft references behave as strong references, and finalizers never run.
 - No bytecode verifier (a class file that itself contains the internal
-  quickened opcodes 0xcb..0xd4 would be misinterpreted).
+  quickened opcodes 0xcb..0xec or 0xfe would be misinterpreted).
 - Build with an LLVM-enabled Zig (the official builds are): the self-hosted
   backend does not inline, and the same code runs about 10x slower.
+
+## Interpreter
+
+`src/interp.zig` is one function: a labeled `switch` over the opcode byte,
+with `continue :dispatch ip[0]` at the end of every handler, so each
+handler ends in its own indirect jump. Every byte value has a prong (no
+range check per dispatch). Grouped handlers (arithmetic, compares, loads,
+stores, field access) are `inline` prongs, instantiated per opcode, so no
+handler switches on the opcode a second time. The loop keeps a bytecode
+pointer, not code + pc. Calls and returns switch frames inside the loop,
+and a frame stores its caller's return address.
+
+Instructions are **quickened** in place the first time they run, using
+the opcodes Java 8 leaves unused (0xcb..0xfd), as HotSpot does:
+
+| Instruction | Quick form | Operand becomes |
+|---|---|---|
+| `getfield`/`putfield` | per type (`get_i32`, `put_ref` with write barrier, ...) | field byte offset |
+| `aload_0` + quick `getfield` | fused `a0_get_*` | (the getfield's) |
+| `invokevirtual`/`invokeinterface` | **inline cache**: resolved method, last receiver class, its target | index into the class's call-site table |
+| `invokespecial`/`invokestatic` | direct target (static: once the class is initialized) | index into the call-site table |
+| `getstatic`/`putstatic` | address of the static slot (class initialized) | index into the class's static-slot table |
+| `checkcast`/`instanceof` | class + the last class that passed | index into the class's cast table |
+| `ldc` of int/float/string, `new` | no resolution or init checks | (unchanged) |
+
+All calls then meet in one place, which switches on the target's
+**shape**: `normal` pushes a frame, while `native`, `abstract`, empty
+methods, constants (`return 0`, `return null`), `return this`, getters and
+setters run without a frame.
+
+Java 8 is a fixed target, and the interpreter relies on it where the spec
+or practice allow:
+
+- JVMS 8 `bastore` truncates to a byte for `boolean[]` too (the `& 1` came
+  with Java 9), so stores need no array class lookup.
+- Java 8 class files never contain the reserved opcodes, so 0xfe serves as
+  an internal "perform the call" target.
+- `invokespecial` needs the ACC_SUPER lookup decided only once per call
+  site: every Java 8 class file sets the flag, and the result never changes.
+
+Two ideas measured and dropped: removing the reference-tag stores (an
+upper bound, with tags removed and no GC) saves only 3-7%, not worth GC-time
+stack maps; fusing more instruction pairs is limited because pairs are
+spread out (the most frequent pair in GTNH is 1.2% of instructions, other
+than call sequences).
+
+Fast benchmark set, wall times in ms (best of several runs; `asm` is ASM 9.4
+reading, tree-transforming and writing 1500 GregTech classes, the work of
+Forge's transformers; HotSpot is 8u in `-Xint` mode):
+
+| | before | after | HotSpot `-Xint` |
+|---|---|---|---|
+| asm (per pass) | 2541 | 1831 | 2900 |
+| static / virtual / interface call (2M) | 45 / 57 / 60 | 28 / 40 / 37 | 114 / 119 / 117 |
+| ArrayList iterator / `List.get` (2M) | 248 / 155 | 154 / 91 | 349 / 332 |
+| sieve / matmul / switch | 113 / 17 / 49 | 77 / 11 / 37 | 70 / 11 / 29 |
+| HashMap / StringBuilder / sort | 180 / 209 / 355 | 135 / 147 / 234 | 307 / 256 / 484 |
+| GcBench (`-Xmx1g`) | 8670 | 6364 | |
+
+GTNH (same machine, 4 cores):
+
+| | before | after |
+|---|---|---|
+| startup to "Done" | 443 s | 299 s |
+| GC during startup | 10.8 s | 10.8 s |
+| 300 s in game, one player | 129 s behind, lagging throughout | 35 s behind, all while chunks generate, then 20 TPS |
+| peak RSS | 2077-2154 MB | 2110-2216 MB |
+
+The quickened-operand tables are per class and hold only sites that ran
+(24 bytes per call site, 8 per static or cast site). In GTNH they add a few
+tens of MB. A class with more than 65536 sites of one kind keeps the slow
+forms for the rest.
 
 ## Performance
 
