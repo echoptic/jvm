@@ -303,6 +303,22 @@ const Quick = struct {
     const invokespecial = 0xde;
     const invokestatic = 0xdf;
     const invokeinterface = 0xe0;
+    /// Statics of initialized classes; the operand indexes the class's
+    /// `quick_statics`, little endian.
+    const getstatic_i32 = 0xe1;
+    const getstatic_ref = 0xe2;
+    const getstatic_i64 = 0xe3;
+    const putstatic_i32 = 0xe4;
+    const putstatic_i64 = 0xe5;
+    /// ldc/ldc_w of an int or float, or of a resolved string.
+    const ldc_i32 = 0xe6;
+    const ldc_w_i32 = 0xe7;
+    const ldc_str = 0xe8;
+    const ldc_w_str = 0xe9;
+    /// Of a resolved class (`new`: of an initialized one).
+    const checkcast = 0xea;
+    const instanceof = 0xeb;
+    const new = 0xec;
     /// Not in code: the dispatch target that performs a call.
     const call = 0xfe;
 
@@ -512,8 +528,15 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             const idx: u16 = if (op == 0x12) ip[1] else readU16p(ip + 1);
             sync(t, fi, pcOf(code, ip), sp);
             switch (cls.cp.tag(idx)) {
-                .integer, .float => putInt(rg, sp, cls.cp.data(idx)),
-                .string, .string_resolved => putRef(rg, sp, try vm.resolveString(cls, idx)),
+                .integer, .float => {
+                    ip[0] = if (op == 0x12) Quick.ldc_i32 else Quick.ldc_w_i32;
+                    continue :dispatch ip[0];
+                },
+                .string, .string_resolved => {
+                    _ = try vm.resolveString(cls, idx);
+                    ip[0] = if (op == 0x12) Quick.ldc_str else Quick.ldc_w_str;
+                    continue :dispatch ip[0];
+                },
                 .class, .class_resolved => {
                     const cid = try vm.resolveClass(t, cls, idx);
                     putRef(rg, sp, try vm.mirror(t, cid));
@@ -523,6 +546,18 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             }
             sp += 1;
             ip += if (op == 0x12) 2 else 3;
+            continue :dispatch ip[0];
+        },
+        // ---- quickened ldc/ldc_w of an int, float or resolved string
+        inline Quick.ldc_i32, Quick.ldc_w_i32, Quick.ldc_str, Quick.ldc_w_str => |op| {
+            const short = op == Quick.ldc_i32 or op == Quick.ldc_str;
+            const idx: u16 = if (short) ip[1] else readU16p(ip + 1);
+            if (op == Quick.ldc_i32 or op == Quick.ldc_w_i32)
+                putInt(rg, sp, cls.cp.data(idx))
+            else
+                putRef(rg, sp, vm.interned.items[cls.cp.data(idx)]);
+            sp += 1;
+            ip += if (short) 2 else 3;
             continue :dispatch ip[0];
         },
         0x14 => { // ldc2_w
@@ -1200,6 +1235,23 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             const f = try vm.resolveField(t, cls, readU16p(ip + 1));
             if (f.class != m.class) try vm.initClass(t, f.class);
             const st = vm.class(f.class).statics;
+            // Once the class is initialized, the quick forms address the
+            // static's slot directly.
+            if (vm.class(f.class).state == .initialized and cls.quick_statics.items.len <= 0xffff) {
+                const q: u8 = if (op == 0xb2) switch (f.kind) {
+                    .long, .double => Quick.getstatic_i64,
+                    .ref => Quick.getstatic_ref,
+                    else => Quick.getstatic_i32,
+                } else switch (f.kind) {
+                    .long, .double => Quick.putstatic_i64,
+                    else => Quick.putstatic_i32,
+                };
+                const idx: u16 = @intCast(cls.quick_statics.items.len);
+                try cls.quick_statics.append(vm.gpa, st.ptr + f.offset);
+                std.mem.writeInt(u16, ip[1..3], idx, .little);
+                ip[0] = q;
+                continue :dispatch ip[0];
+            }
             if (op == 0xb2) {
                 switch (f.kind) {
                     .long, .double => {
@@ -1228,6 +1280,41 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
                     },
                 }
             }
+            ip += 3;
+            continue :dispatch ip[0];
+        },
+        // ---- quickened getstatic/putstatic: the operand indexes
+        // `cls.quick_statics`
+        Quick.getstatic_i32 => {
+            putInt(rg, sp, cls.quick_statics.items[Quick.offsetp(ip)][0]);
+            sp += 1;
+            ip += 3;
+            continue :dispatch ip[0];
+        },
+        Quick.getstatic_ref => {
+            putRef(rg, sp, .from(cls.quick_statics.items[Quick.offsetp(ip)][0]));
+            sp += 1;
+            ip += 3;
+            continue :dispatch ip[0];
+        },
+        Quick.getstatic_i64 => {
+            const p = cls.quick_statics.items[Quick.offsetp(ip)];
+            putLong(rg, sp, (@as(u64, p[1]) << 32) | p[0]);
+            sp += 2;
+            ip += 3;
+            continue :dispatch ip[0];
+        },
+        Quick.putstatic_i32 => {
+            sp -= 1;
+            cls.quick_statics.items[Quick.offsetp(ip)][0] = s[sp];
+            ip += 3;
+            continue :dispatch ip[0];
+        },
+        Quick.putstatic_i64 => {
+            const p = cls.quick_statics.items[Quick.offsetp(ip)];
+            sp -= 2;
+            p[0] = s[sp];
+            p[1] = s[sp + 1];
             ip += 3;
             continue :dispatch ip[0];
         },
@@ -1456,7 +1543,17 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             const c = vm.class(cid);
             if (c.flags.abstract or c.flags.interface) return vm.throwFmt(t, "java/lang/InstantiationError", "{s}", .{vm.str(c.name)});
             try vm.initClass(t, cid);
+            // The quick form skips the checks, once <clinit> has finished.
+            if (c.state == .initialized) ip[0] = Quick.new;
             putRef(rg, sp, try allocObject(vm, t, cid));
+            sp += 1;
+            ip += 3;
+            continue :dispatch ip[0];
+        },
+        Quick.new => {
+            sync(t, fi, pcOf(code, ip), sp);
+            if (vm.safepointPending()) try vm.safepoint(t);
+            putRef(rg, sp, try allocObject(vm, t, .from(cls.cp.data(readU16p(ip + 1)))));
             sp += 1;
             ip += 3;
             continue :dispatch ip[0];
@@ -1506,11 +1603,25 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
                 continue :dispatch ip[0];
             }
             sync(t, fi, pcOf(code, ip), sp);
-            const target = try vm.resolveClass(t, cls, readU16p(ip + 1));
-            const ok = vm.isAssignable(heap.classOf(obj), target);
-            if (op == 0xc1) {
+            _ = try vm.resolveClass(t, cls, readU16p(ip + 1));
+            ip[0] = if (op == 0xc0) Quick.checkcast else Quick.instanceof;
+            continue :dispatch ip[0];
+        },
+        // ---- checkcast/instanceof of a resolved class
+        inline Quick.checkcast, Quick.instanceof => |op| {
+            const obj: Ref = .from(s[sp - 1]);
+            if (obj == .null) {
+                if (op == Quick.instanceof) putInt(rg, sp - 1, 0);
+                ip += 3;
+                continue :dispatch ip[0];
+            }
+            const target: types.ClassId = .from(cls.cp.data(readU16p(ip + 1)));
+            const rc = heap.classOf(obj);
+            const ok = rc == target or vm.isAssignable(rc, target);
+            if (op == Quick.instanceof) {
                 putInt(rg, sp - 1, @intFromBool(ok));
             } else if (!ok) {
+                sync(t, fi, pcOf(code, ip), sp);
                 return vm.throwFmt(t, "java/lang/ClassCastException", "{f} cannot be cast to {f}", .{
                     dotted(vm, heap.classOf(obj)), dotted(vm, target),
                 });
@@ -1671,7 +1782,7 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             continue :dispatch ip[0];
         },
         // Every byte value has a prong, so dispatch needs no range check.
-        0xca, 0xe1...0xfd, 0xff => |op| {
+        0xca, 0xed...0xfd, 0xff => |op| {
             sync(t, fi, pcOf(code, ip), sp);
             return vm.throwFmt(t, "java/lang/VerifyError", "bad opcode 0x{x} in {s}.{s}", .{ op, vm.str(cls.name), vm.str(m.name) });
         },

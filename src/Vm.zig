@@ -157,6 +157,8 @@ pub const Class = struct {
     /// Call sites of this class's code that the interpreter quickened:
     /// a quick invoke's operand indexes this list (see interp.zig).
     ics: std.ArrayList(InlineCache) = .empty,
+    /// Static slots that quickened getstatic/putstatic address.
+    quick_statics: std.ArrayList([*]u32) = .empty,
 
     pub const State = enum(u8) { linked, initializing, initialized, failed };
 
@@ -417,7 +419,10 @@ pub fn destroy(vm: *Vm) void {
     vm.class_path.deinit();
     vm.heap.deinit();
     vm.strings.deinit(gpa);
-    for (vm.classes.items) |c| c.ics.deinit(gpa);
+    for (vm.classes.items) |c| {
+        c.ics.deinit(gpa);
+        c.quick_statics.deinit(gpa);
+    }
     vm.classes.deinit(gpa);
     vm.class_map.deinit(gpa);
     vm.boot_packages.deinit(gpa);
