@@ -66,6 +66,24 @@ inline fn readI32(code: []const u8, at: u32) i32 {
     return std.mem.readInt(i32, code[at..][0..4], .big);
 }
 
+inline fn readI16p(p: [*]const u8) i16 {
+    return std.mem.readInt(i16, p[0..2], .big);
+}
+inline fn readU16p(p: [*]const u8) u16 {
+    return std.mem.readInt(u16, p[0..2], .big);
+}
+inline fn readI32p(p: [*]const u8) i32 {
+    return std.mem.readInt(i32, p[0..4], .big);
+}
+/// The bytecode index of `ip` within `code`.
+inline fn pcOf(code: []const u8, ip: [*]const u8) u32 {
+    return @intCast(ip - code.ptr);
+}
+/// A branch: `ip` moved by a signed offset.
+inline fn jump(ip: [*]u8, off: i32) [*]u8 {
+    return @ptrFromInt(@intFromPtr(ip) +% @as(usize, @bitCast(@as(isize, off))));
+}
+
 inline fn f32of(v: u32) f32 {
     return @bitCast(v);
 }
@@ -279,6 +297,14 @@ const Quick = struct {
     const a0_fuse = 0x0b;
     /// putfield of a reference (with the write barrier).
     const put_ref = 0xdc;
+    /// Resolved invokes; the operand is an index into the class's inline
+    /// caches (`Class.ics`), little endian.
+    const invokevirtual = 0xdd;
+    const invokespecial = 0xde;
+    const invokestatic = 0xdf;
+    const invokeinterface = 0xe0;
+    /// Not in code: the dispatch target that performs a call.
+    const call = 0xfe;
 
     fn get(k: Kind) u8 {
         return switch (k) {
@@ -315,6 +341,10 @@ const Quick = struct {
     inline fn offset(code: []const u8, pc: u32) u32 {
         return std.mem.readInt(u16, code[pc + 1 ..][0..2], .little);
     }
+
+    inline fn offsetp(ip: [*]const u8) u32 {
+        return std.mem.readInt(u16, ip[1..3], .little);
+    }
 };
 
 /// Recognize bodies that `invoke*` can run without a frame. A getter or
@@ -323,7 +353,9 @@ const Quick = struct {
 /// then it stays `.unknown` and is looked at again on the next call.
 fn classify(m: *Method) Method.Shape {
     const c = m.code;
-    if (m.flags.synchronized or m.flags.native or c.len == 0) return .normal;
+    if (m.native != null or m.flags.native) return .native;
+    if (m.flags.abstract) return .abstract;
+    if (m.flags.synchronized or c.len == 0) return .normal;
     if (c.len == 1 and c[0] == 0xb1) return .empty; // return
     // A constant: iconst_m1..5 / bipush / sipush / aconst_null, then xreturn.
     if (c.len >= 2 and c.len <= 4 and m.ret != .long and m.ret != .double) {
@@ -387,7 +419,17 @@ fn classify(m: *Method) Method.Shape {
 }
 
 fn invokeLength(op: u8) u32 {
-    return if (op == 0xb9 or op == 0xba) 5 else 3;
+    return if (op == 0xb9 or op == 0xba or op == Quick.invokeinterface) 5 else 3;
+}
+
+/// Rewrite the invoke at `ip` to its quick form `op` with a new inline
+/// cache entry; left alone once the class has 65536 of them.
+fn quickenInvoke(vm: *Vm, cls: *Vm.Class, ip: [*]u8, op: u8, method: *Method, target: *Method, class: types.ClassId) Error!void {
+    if (cls.ics.items.len > 0xffff) return;
+    const idx: u16 = @intCast(cls.ics.items.len);
+    try cls.ics.append(vm.gpa, .{ .method = method, .target = target, .class = class, .arg_slots = method.arg_slots });
+    std.mem.writeInt(u16, ip[1..3], idx, .little);
+    ip[0] = op;
 }
 
 /// Interpret the top frame until it calls, returns, or throws.
@@ -399,11 +441,14 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
     var cls = vm.class(m.class);
     var code = m.code;
     var lp = t.frames.items[fi].locals;
-    var pc = t.frames.items[fi].pc;
+    var ip: [*]u8 = code.ptr + t.frames.items[fi].pc;
     var sp = t.frames.items[fi].sp;
     const s = t.slots;
     const rg: Regs = .{ .slots = t.slots.ptr, .tags = t.tags.ptr };
     const heap = &vm.heap;
+    // The operands of `Quick.call`.
+    var call_target: *Method = undefined;
+    var call_base: u32 = undefined;
 
     // Persist pc/sp before anything that may run Java code (class init,
     // exception construction, natives) or unwind.
@@ -414,56 +459,56 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
         }
     }.f;
 
-    dispatch: switch (code[pc]) {
+    dispatch: switch (ip[0]) {
         0x00 => { // nop
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x01 => { // aconst_null
             putRef(rg, sp, .null);
             sp += 1;
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x02...0x08 => |op| { // iconst_m1..iconst_5
             putInt(rg, sp, u32of(@as(i32, op) - 3));
             sp += 1;
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x09, 0x0a => |op| { // lconst_0/1
             putLong(rg, sp, op - 0x09);
             sp += 2;
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x0b...0x0d => |op| { // fconst_0..2
             putInt(rg, sp, bits32(@floatFromInt(op - 0x0b)));
             sp += 1;
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x0e, 0x0f => |op| { // dconst_0/1
             putLong(rg, sp, bits64(@floatFromInt(op - 0x0e)));
             sp += 2;
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x10 => { // bipush
-            putInt(rg, sp, u32of(@as(i8, @bitCast(code[pc + 1]))));
+            putInt(rg, sp, u32of(@as(i8, @bitCast(ip[1]))));
             sp += 1;
-            pc += 2;
-            continue :dispatch code[pc];
+            ip += 2;
+            continue :dispatch ip[0];
         },
         0x11 => { // sipush
-            putInt(rg, sp, u32of(readI16(code, pc + 1)));
+            putInt(rg, sp, u32of(readI16p(ip + 1)));
             sp += 1;
-            pc += 3;
-            continue :dispatch code[pc];
+            ip += 3;
+            continue :dispatch ip[0];
         },
         0x12, 0x13 => |op| { // ldc, ldc_w
-            const idx: u16 = if (op == 0x12) code[pc + 1] else readU16(code, pc + 1);
-            sync(t, fi, pc, sp);
+            const idx: u16 = if (op == 0x12) ip[1] else readU16p(ip + 1);
+            sync(t, fi, pcOf(code, ip), sp);
             switch (cls.cp.tag(idx)) {
                 .integer, .float => putInt(rg, sp, cls.cp.data(idx)),
                 .string, .string_resolved => putRef(rg, sp, try vm.resolveString(cls, idx)),
@@ -475,75 +520,75 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
                 else => return error.InternalError,
             }
             sp += 1;
-            pc += if (op == 0x12) 2 else 3;
-            continue :dispatch code[pc];
+            ip += if (op == 0x12) 2 else 3;
+            continue :dispatch ip[0];
         },
         0x14 => { // ldc2_w
-            const idx = readU16(code, pc + 1);
+            const idx = readU16p(ip + 1);
             putLong(rg, sp, cls.cp.long(idx));
             sp += 2;
-            pc += 3;
-            continue :dispatch code[pc];
+            ip += 3;
+            continue :dispatch ip[0];
         },
         0x15, 0x17 => { // iload, fload
-            putInt(rg, sp, s[lp + code[pc + 1]]);
+            putInt(rg, sp, s[lp + ip[1]]);
             sp += 1;
-            pc += 2;
-            continue :dispatch code[pc];
+            ip += 2;
+            continue :dispatch ip[0];
         },
         0x16, 0x18 => { // lload, dload
-            const i = lp + code[pc + 1];
+            const i = lp + ip[1];
             putLong(rg, sp, getLong(rg, i));
             sp += 2;
-            pc += 2;
-            continue :dispatch code[pc];
+            ip += 2;
+            continue :dispatch ip[0];
         },
         0x19 => { // aload
-            copySlot(rg, sp, lp + code[pc + 1]);
+            copySlot(rg, sp, lp + ip[1]);
             sp += 1;
-            pc += 2;
-            continue :dispatch code[pc];
+            ip += 2;
+            continue :dispatch ip[0];
         },
         0x1a...0x1d => |op| { // iload_n
             putInt(rg, sp, s[lp + op - 0x1a]);
             sp += 1;
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x1e...0x21 => |op| { // lload_n
             putLong(rg, sp, getLong(rg, lp + op - 0x1e));
             sp += 2;
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x22...0x25 => |op| { // fload_n
             putInt(rg, sp, s[lp + op - 0x22]);
             sp += 1;
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x26...0x29 => |op| { // dload_n
             putLong(rg, sp, getLong(rg, lp + op - 0x26));
             sp += 2;
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x2a => { // aload_0: fuse with a quickened getfield after it
-            const next = code[pc + 1];
+            const next = ip[1];
             if (next >= Quick.get_i32 and next <= Quick.get_i16) {
-                code[pc] = next + Quick.a0_fuse;
-                continue :dispatch code[pc];
+                ip[0] = next + Quick.a0_fuse;
+                continue :dispatch ip[0];
             }
             copySlot(rg, sp, lp);
             sp += 1;
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x2b...0x2d => |op| { // aload_n
             copySlot(rg, sp, lp + op - 0x2a);
             sp += 1;
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x2e...0x35 => |op| { // xaload
             const arr: Ref = .from(s[sp - 2]);
@@ -552,7 +597,7 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             // pc/sp are persisted only on the exception paths (and before
             // aastore's type check, which may throw).
             if (arr == .null or i >= @as(u32, @bitCast(heap.arrayLength(arr)))) {
-                sync(t, fi, pc, sp);
+                sync(t, fi, pcOf(code, ip), sp);
                 if (arr == .null) return vm.throwNpe(t);
                 return vm.throwFmt(t, "java/lang/ArrayIndexOutOfBoundsException", "{d}", .{index});
             }
@@ -570,56 +615,56 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
                 else => unreachable,
             }
             sp += 1;
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x36, 0x38 => { // istore, fstore
             sp -= 1;
-            putInt(rg, lp + code[pc + 1], s[sp]);
-            pc += 2;
-            continue :dispatch code[pc];
+            putInt(rg, lp + ip[1], s[sp]);
+            ip += 2;
+            continue :dispatch ip[0];
         },
         0x37, 0x39 => { // lstore, dstore
             sp -= 2;
-            putLong(rg, lp + code[pc + 1], getLong(rg, sp));
-            pc += 2;
-            continue :dispatch code[pc];
+            putLong(rg, lp + ip[1], getLong(rg, sp));
+            ip += 2;
+            continue :dispatch ip[0];
         },
         0x3a => { // astore (also stores jsr return addresses, so copy the tag)
             sp -= 1;
-            copySlot(rg, lp + code[pc + 1], sp);
-            pc += 2;
-            continue :dispatch code[pc];
+            copySlot(rg, lp + ip[1], sp);
+            ip += 2;
+            continue :dispatch ip[0];
         },
         0x3b...0x3e => |op| { // istore_n
             sp -= 1;
             putInt(rg, lp + op - 0x3b, s[sp]);
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x3f...0x42 => |op| { // lstore_n
             sp -= 2;
             putLong(rg, lp + op - 0x3f, getLong(rg, sp));
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x43...0x46 => |op| { // fstore_n
             sp -= 1;
             putInt(rg, lp + op - 0x43, s[sp]);
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x47...0x4a => |op| { // dstore_n
             sp -= 2;
             putLong(rg, lp + op - 0x47, getLong(rg, sp));
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x4b...0x4e => |op| { // astore_n
             sp -= 1;
             copySlot(rg, lp + op - 0x4b, sp);
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x4f...0x56 => |op| { // xastore
             const wide = op == 0x50 or op == 0x52;
@@ -630,7 +675,7 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             // pc/sp are persisted only on the exception paths (and before
             // aastore's type check, which may throw).
             if (arr == .null or i >= @as(u32, @bitCast(heap.arrayLength(arr)))) {
-                sync(t, fi, pc, sp);
+                sync(t, fi, pcOf(code, ip), sp);
                 if (arr == .null) return vm.throwNpe(t);
                 return vm.throwFmt(t, "java/lang/ArrayIndexOutOfBoundsException", "{d}", .{index});
             }
@@ -641,48 +686,46 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
                 0x53 => {
                     const val: Ref = .from(v);
                     if (val != .null) {
-                        sync(t, fi, pc, sp);
+                        sync(t, fi, pcOf(code, ip), sp);
                         const elem_class = vm.class(heap.classOf(arr)).component;
                         if (!vm.isAssignable(heap.classOf(val), elem_class))
                             return vm.throwFmt(t, "java/lang/ArrayStoreException", "{f}", .{dotted(vm, heap.classOf(val))});
                     }
                     heap.arraySetRef(arr, i, v);
                 },
-                0x54 => {
-                    // boolean[] stores only the low bit.
-                    const is_bool = vm.class(heap.classOf(arr)).elem == .boolean;
-                    heap.arrayData(u8, arr)[i] = if (is_bool) @as(u8, @truncate(v)) & 1 else @truncate(v);
-                },
+                // JVMS 8 bastore truncates to a byte for boolean[] too (the
+                // `& 1` for boolean[] arrived in Java 9), as HotSpot 8 does.
+                0x54 => heap.arrayData(u8, arr)[i] = @truncate(v),
                 0x55, 0x56 => heap.arrayData(u16, arr)[i] = @truncate(v),
                 else => unreachable,
             }
             sp -= vslots + 2;
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x57 => { // pop
             sp -= 1;
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x58 => { // pop2
             sp -= 2;
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x59 => { // dup
             copySlot(rg, sp, sp - 1);
             sp += 1;
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x5a => { // dup_x1: ..b a -> ..a b a
             copySlot(rg, sp, sp - 1);
             copySlot(rg, sp - 1, sp - 2);
             copySlot(rg, sp - 2, sp);
             sp += 1;
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x5b => { // dup_x2: ..c b a -> ..a c b a
             copySlot(rg, sp, sp - 1);
@@ -690,15 +733,15 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             copySlot(rg, sp - 2, sp - 3);
             copySlot(rg, sp - 3, sp);
             sp += 1;
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x5c => { // dup2
             copySlot(rg, sp, sp - 2);
             copySlot(rg, sp + 1, sp - 1);
             sp += 2;
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x5d => { // dup2_x1: ..c b a -> ..b a c b a
             copySlot(rg, sp + 1, sp - 1);
@@ -707,8 +750,8 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             copySlot(rg, sp - 3, sp);
             copySlot(rg, sp - 2, sp + 1);
             sp += 2;
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x5e => { // dup2_x2: ..d c b a -> ..b a d c b a
             copySlot(rg, sp + 1, sp - 1);
@@ -718,15 +761,15 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             copySlot(rg, sp - 4, sp);
             copySlot(rg, sp - 3, sp + 1);
             sp += 2;
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x5f => { // swap
             copySlot(rg, sp, sp - 1);
             copySlot(rg, sp - 1, sp - 2);
             copySlot(rg, sp - 2, sp);
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         // ---- int arithmetic
         0x60, 0x64, 0x68, 0x7e, 0x80, 0x82, 0x78, 0x7a, 0x7c => |op| {
@@ -747,14 +790,14 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             };
             sp -= 1;
             s[sp - 1] = u32of(r);
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x6c, 0x70 => |op| { // idiv, irem
             const b = i32of(s[sp - 1]);
             const a = i32of(s[sp - 2]);
             if (b == 0) {
-                sync(t, fi, pc, sp);
+                sync(t, fi, pcOf(code, ip), sp);
                 return vm.throw(t, "java/lang/ArithmeticException", "/ by zero");
             }
             const r: i32 = if (b == -1)
@@ -762,13 +805,13 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             else if (op == 0x6c) @divTrunc(a, b) else @rem(a, b);
             sp -= 1;
             s[sp - 1] = u32of(r);
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x74 => { // ineg
             s[sp - 1] = u32of(0 -% i32of(s[sp - 1]));
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         // ---- long arithmetic
         0x61, 0x65, 0x69, 0x7f, 0x81, 0x83 => |op| {
@@ -785,14 +828,14 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             };
             sp -= 2;
             putLong(rg, sp - 2, @bitCast(r));
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x6d, 0x71 => |op| { // ldiv, lrem
             const b: i64 = @bitCast(getLong(rg, sp - 2));
             const a: i64 = @bitCast(getLong(rg, sp - 4));
             if (b == 0) {
-                sync(t, fi, pc, sp);
+                sync(t, fi, pcOf(code, ip), sp);
                 return vm.throw(t, "java/lang/ArithmeticException", "/ by zero");
             }
             const r: i64 = if (b == -1)
@@ -800,14 +843,14 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             else if (op == 0x6d) @divTrunc(a, b) else @rem(a, b);
             sp -= 2;
             putLong(rg, sp - 2, @bitCast(r));
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x75 => { // lneg
             const a: i64 = @bitCast(getLong(rg, sp - 2));
             putLong(rg, sp - 2, @bitCast(0 -% a));
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x79, 0x7b, 0x7d => |op| { // lshl, lshr, lushr (shift count is an int)
             const sh: u6 = @truncate(s[sp - 1]);
@@ -820,8 +863,8 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             };
             sp -= 1;
             putLong(rg, sp - 2, r);
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         // ---- float arithmetic
         0x62, 0x66, 0x6a, 0x6e, 0x72 => |op| {
@@ -837,13 +880,13 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             };
             sp -= 1;
             s[sp - 1] = bits32(r);
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x76 => { // fneg
             s[sp - 1] = bits32(-f32of(s[sp - 1]));
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         // ---- double arithmetic
         0x63, 0x67, 0x6b, 0x6f, 0x73 => |op| {
@@ -859,131 +902,131 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             };
             sp -= 2;
             putLong(rg, sp - 2, bits64(r));
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x77 => { // dneg
             putLong(rg, sp - 2, bits64(-f64of(getLong(rg, sp - 2))));
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x84 => { // iinc
-            const i = lp + code[pc + 1];
-            s[i] = u32of(i32of(s[i]) +% @as(i8, @bitCast(code[pc + 2])));
-            pc += 3;
-            continue :dispatch code[pc];
+            const i = lp + ip[1];
+            s[i] = u32of(i32of(s[i]) +% @as(i8, @bitCast(ip[2])));
+            ip += 3;
+            continue :dispatch ip[0];
         },
         // ---- conversions
         0x85 => { // i2l
             putLong(rg, sp - 1, @bitCast(@as(i64, i32of(s[sp - 1]))));
             sp += 1;
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x86 => { // i2f
             s[sp - 1] = bits32(@floatFromInt(i32of(s[sp - 1])));
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x87 => { // i2d
             putLong(rg, sp - 1, bits64(@floatFromInt(i32of(s[sp - 1]))));
             sp += 1;
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x88 => { // l2i
             sp -= 1;
             putInt(rg, sp - 1, s[sp - 1]); // low word
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x89 => { // l2f
             const v: i64 = @bitCast(getLong(rg, sp - 2));
             sp -= 1;
             putInt(rg, sp - 1, bits32(@floatFromInt(v)));
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x8a => { // l2d
             const v: i64 = @bitCast(getLong(rg, sp - 2));
             putLong(rg, sp - 2, bits64(@floatFromInt(v)));
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x8b => { // f2i
             s[sp - 1] = u32of(floatToInt(i32, f32of(s[sp - 1])));
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x8c => { // f2l
             putLong(rg, sp - 1, @bitCast(floatToInt(i64, f32of(s[sp - 1]))));
             sp += 1;
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x8d => { // f2d
             putLong(rg, sp - 1, bits64(f32of(s[sp - 1])));
             sp += 1;
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x8e => { // d2i
             const v = f64of(getLong(rg, sp - 2));
             sp -= 1;
             putInt(rg, sp - 1, u32of(floatToInt(i32, v)));
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x8f => { // d2l
             putLong(rg, sp - 2, @bitCast(floatToInt(i64, f64of(getLong(rg, sp - 2)))));
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x90 => { // d2f
             const v = f64of(getLong(rg, sp - 2));
             sp -= 1;
             putInt(rg, sp - 1, bits32(@floatCast(v)));
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x91 => { // i2b
             s[sp - 1] = u32of(@as(i8, @truncate(i32of(s[sp - 1]))));
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x92 => { // i2c
             s[sp - 1] = @as(u16, @truncate(s[sp - 1]));
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x93 => { // i2s
             s[sp - 1] = u32of(@as(i16, @truncate(i32of(s[sp - 1]))));
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x94 => { // lcmp
             const b: i64 = @bitCast(getLong(rg, sp - 2));
             const a: i64 = @bitCast(getLong(rg, sp - 4));
             sp -= 3;
             putInt(rg, sp - 1, u32of(if (a < b) -1 else if (a > b) @as(i32, 1) else 0));
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x95, 0x96 => |op| { // fcmpl, fcmpg
             const b = f32of(s[sp - 1]);
             const a = f32of(s[sp - 2]);
             sp -= 1;
             s[sp - 1] = u32of(fcmp(a, b, if (op == 0x95) -1 else 1));
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0x97, 0x98 => |op| { // dcmpl, dcmpg
             const b = f64of(getLong(rg, sp - 2));
             const a = f64of(getLong(rg, sp - 4));
             sp -= 3;
             putInt(rg, sp - 1, u32of(fcmp(a, b, if (op == 0x97) -1 else 1)));
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         // ---- branches
         0x99...0x9e => |op| { // if<cond>
@@ -999,14 +1042,14 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
                 else => unreachable,
             };
             if (taken) {
-                const off = readI16(code, pc + 1);
-                pc = @intCast(@as(i64, pc) + off);
-                if (off < 0 and vm.safepointPending()) {
-                    sync(t, fi, pc, sp);
+                const off = readI16p(ip + 1);
+                ip = jump(ip, off);
+                if (off < 0 and vm.branchPending()) {
+                    sync(t, fi, pcOf(code, ip), sp);
                     try vm.safepoint(t);
                 }
-            } else pc += 3;
-            continue :dispatch code[pc];
+            } else ip += 3;
+            continue :dispatch ip[0];
         },
         0x9f...0xa4 => |op| { // if_icmp<cond>
             sp -= 2;
@@ -1022,86 +1065,86 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
                 else => unreachable,
             };
             if (taken) {
-                const off = readI16(code, pc + 1);
-                pc = @intCast(@as(i64, pc) + off);
-                if (off < 0 and vm.safepointPending()) {
-                    sync(t, fi, pc, sp);
+                const off = readI16p(ip + 1);
+                ip = jump(ip, off);
+                if (off < 0 and vm.branchPending()) {
+                    sync(t, fi, pcOf(code, ip), sp);
                     try vm.safepoint(t);
                 }
-            } else pc += 3;
-            continue :dispatch code[pc];
+            } else ip += 3;
+            continue :dispatch ip[0];
         },
         0xa5, 0xa6 => |op| { // if_acmpeq/ne
             sp -= 2;
             const eq = s[sp] == s[sp + 1];
             const taken = if (op == 0xa5) eq else !eq;
             if (taken) {
-                const off = readI16(code, pc + 1);
-                pc = @intCast(@as(i64, pc) + off);
-                if (off < 0 and vm.safepointPending()) {
-                    sync(t, fi, pc, sp);
+                const off = readI16p(ip + 1);
+                ip = jump(ip, off);
+                if (off < 0 and vm.branchPending()) {
+                    sync(t, fi, pcOf(code, ip), sp);
                     try vm.safepoint(t);
                 }
-            } else pc += 3;
-            continue :dispatch code[pc];
+            } else ip += 3;
+            continue :dispatch ip[0];
         },
         0xc6, 0xc7 => |op| { // ifnull, ifnonnull
             sp -= 1;
             const is_null = s[sp] == 0;
             const taken = if (op == 0xc6) is_null else !is_null;
             if (taken) {
-                const off = readI16(code, pc + 1);
-                pc = @intCast(@as(i64, pc) + off);
-                if (off < 0 and vm.safepointPending()) {
-                    sync(t, fi, pc, sp);
+                const off = readI16p(ip + 1);
+                ip = jump(ip, off);
+                if (off < 0 and vm.branchPending()) {
+                    sync(t, fi, pcOf(code, ip), sp);
                     try vm.safepoint(t);
                 }
-            } else pc += 3;
-            continue :dispatch code[pc];
+            } else ip += 3;
+            continue :dispatch ip[0];
         },
         0xa7 => { // goto
-            const off = readI16(code, pc + 1);
-            pc = @intCast(@as(i64, pc) + off);
-            if (off < 0 and vm.safepointPending()) {
-                sync(t, fi, pc, sp);
+            const off = readI16p(ip + 1);
+            ip = jump(ip, off);
+            if (off < 0 and vm.branchPending()) {
+                sync(t, fi, pcOf(code, ip), sp);
                 try vm.safepoint(t);
             }
-            continue :dispatch code[pc];
+            continue :dispatch ip[0];
         },
         0xc8 => { // goto_w
-            const off = readI32(code, pc + 1);
-            pc = @intCast(@as(i64, pc) + off);
-            if (off < 0 and vm.safepointPending()) {
-                sync(t, fi, pc, sp);
+            const off = readI32p(ip + 1);
+            ip = jump(ip, off);
+            if (off < 0 and vm.branchPending()) {
+                sync(t, fi, pcOf(code, ip), sp);
                 try vm.safepoint(t);
             }
-            continue :dispatch code[pc];
+            continue :dispatch ip[0];
         },
         0xa8, 0xc9 => |op| { // jsr, jsr_w
             const len: u32 = if (op == 0xa8) 3 else 5;
-            putInt(rg, sp, pc + len);
+            putInt(rg, sp, pcOf(code, ip) + len);
             sp += 1;
-            const off: i64 = if (op == 0xa8) readI16(code, pc + 1) else readI32(code, pc + 1);
-            pc = @intCast(@as(i64, pc) + off);
-            continue :dispatch code[pc];
+            const off: i32 = if (op == 0xa8) readI16p(ip + 1) else readI32p(ip + 1);
+            ip = jump(ip, off);
+            continue :dispatch ip[0];
         },
         0xa9 => { // ret
-            pc = s[lp + code[pc + 1]];
-            continue :dispatch code[pc];
+            ip = code.ptr + s[lp + ip[1]];
+            continue :dispatch ip[0];
         },
         0xaa => { // tableswitch
-            const base = (pc + 4) & ~@as(u32, 3);
+            const base = (pcOf(code, ip) + 4) & ~@as(u32, 3);
             const default = readI32(code, base);
             const low = readI32(code, base + 4);
             const high = readI32(code, base + 8);
             sp -= 1;
             const v = i32of(s[sp]);
             const off = if (v < low or v > high) default else readI32(code, base + 12 + 4 * @as(u32, @intCast(v - low)));
-            pc = @intCast(@as(i64, pc) + off);
-            continue :dispatch code[pc];
+            ip = jump(ip, off);
+            continue :dispatch ip[0];
         },
         0xab => { // lookupswitch
-            const base = (pc + 4) & ~@as(u32, 3);
+            const base = (pcOf(code, ip) + 4) & ~@as(u32, 3);
             const default = readI32(code, base);
             const npairs: u32 = @intCast(readI32(code, base + 4));
             sp -= 1;
@@ -1118,8 +1161,8 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
                     break;
                 } else if (key < v) lo = mid + 1 else hi = mid;
             }
-            pc = @intCast(@as(i64, pc) + off);
-            continue :dispatch code[pc];
+            ip = jump(ip, off);
+            continue :dispatch ip[0];
         },
         // ---- returns
         0xac...0xb1 => |op| {
@@ -1132,7 +1175,7 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             var k: u32 = 0;
             while (k < ret_slots) : (k += 1) copySlot(rg, lp + k, sp - ret_slots + k);
             if (t.frames.items[fi].lock != .null) {
-                sync(t, fi, pc, sp);
+                sync(t, fi, pcOf(code, ip), sp);
                 try threads.exit(vm, t, t.frames.items[fi].lock);
             }
             _ = t.frames.pop();
@@ -1145,14 +1188,14 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             cls = vm.class(m.class);
             code = m.code;
             lp = caller.locals;
-            pc = caller.pc;
+            ip = code.ptr + caller.pc;
             sp = caller.sp;
-            continue :dispatch code[pc];
+            continue :dispatch ip[0];
         },
         // ---- fields
         0xb2, 0xb3 => |op| { // getstatic, putstatic
-            sync(t, fi, pc, sp);
-            const f = try vm.resolveField(t, cls, readU16(code, pc + 1));
+            sync(t, fi, pcOf(code, ip), sp);
+            const f = try vm.resolveField(t, cls, readU16p(ip + 1));
             if (f.class != m.class) try vm.initClass(t, f.class);
             const st = vm.class(f.class).statics;
             if (op == 0xb2) {
@@ -1183,13 +1226,13 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
                     },
                 }
             }
-            pc += 3;
-            continue :dispatch code[pc];
+            ip += 3;
+            continue :dispatch ip[0];
         },
         0xb4 => { // getfield
-            sync(t, fi, pc, sp);
-            const f = try vm.resolveField(t, cls, readU16(code, pc + 1));
-            if (Quick.rewrite(code, pc, Quick.get(f.kind), f.offset)) continue :dispatch code[pc];
+            sync(t, fi, pcOf(code, ip), sp);
+            const f = try vm.resolveField(t, cls, readU16p(ip + 1));
+            if (Quick.rewrite(code, pcOf(code, ip), Quick.get(f.kind), f.offset)) continue :dispatch ip[0];
             const obj: Ref = .from(s[sp - 1]);
             if (obj == .null) return vm.throwNpe(t);
             sp -= 1;
@@ -1206,13 +1249,13 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
                 .void => unreachable,
             }
             sp += 1;
-            pc += 3;
-            continue :dispatch code[pc];
+            ip += 3;
+            continue :dispatch ip[0];
         },
         0xb5 => { // putfield
-            sync(t, fi, pc, sp);
-            const f = try vm.resolveField(t, cls, readU16(code, pc + 1));
-            if (Quick.rewrite(code, pc, Quick.put(f.kind), f.offset)) continue :dispatch code[pc];
+            sync(t, fi, pcOf(code, ip), sp);
+            const f = try vm.resolveField(t, cls, readU16p(ip + 1));
+            if (Quick.rewrite(code, pcOf(code, ip), Quick.put(f.kind), f.offset)) continue :dispatch ip[0];
             const vslots = f.kind.slots();
             const obj: Ref = .from(s[sp - vslots - 1]);
             if (obj == .null) return vm.throwNpe(t);
@@ -1227,67 +1270,125 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
                 .void => unreachable,
             }
             sp -= vslots + 1;
-            pc += 3;
-            continue :dispatch code[pc];
+            ip += 3;
+            continue :dispatch ip[0];
         },
         // ---- invocation
         0xb6, 0xb7, 0xb8, 0xb9 => |op| {
-            sync(t, fi, pc, sp);
-            if (vm.safepointPending()) try vm.safepoint(t);
-            var target = try vm.resolveMethod(t, cls, readU16(code, pc + 1));
+            sync(t, fi, pcOf(code, ip), sp);
+            var target = try vm.resolveMethod(t, cls, readU16p(ip + 1));
             const base = sp - target.arg_slots;
             if (target.poly != .none) {
                 // MethodHandle.invokeExact etc.: continue as a call of the
-                // method the handle stands for.
-                target = try @import("invoke.zig").polyTarget(vm, t, target, base);
-            } else switch (op) {
+                // method the handle stands for (never quickened).
+                call_target = try @import("invoke.zig").polyTarget(vm, t, target, base);
+                call_base = base;
+                continue :dispatch Quick.call;
+            }
+            switch (op) {
                 0xb8 => { // invokestatic
                     if (!target.flags.static) return vm.throwFmt(t, "java/lang/IncompatibleClassChangeError", "{s}", .{vm.str(target.name)});
                     if (target.class != m.class) try vm.initClass(t, target.class);
+                    // The quick form skips the initialization check, so
+                    // only once <clinit> has finished (not while it runs).
+                    if (vm.class(target.class).state == .initialized)
+                        try quickenInvoke(vm, cls, ip, Quick.invokestatic, target, target, .none);
                 },
                 0xb7 => { // invokespecial
                     if (s[base] == 0) return vm.throwNpe(t);
+                    const declared = target;
                     if (target.name != vm.names.init and cls.flags.synchronized and
                         target.class != m.class and cls.super != .none and
                         vm.isSubclassOf(m.class, target.class) and !vm.class(target.class).isInterface())
                     {
                         target = vm.findMethod(cls.super, target.name, target.desc) orelse target;
                     }
+                    try quickenInvoke(vm, cls, ip, Quick.invokespecial, declared, target, .none);
                 },
                 else => { // invokevirtual, invokeinterface
                     const recv: Ref = .from(s[base]);
                     if (recv == .null) return vm.throwNpe(t);
-                    if (!target.flags.private) target = try vm.selectVirtual(heap.classOf(recv), target);
+                    const rc = heap.classOf(recv);
+                    const declared = target;
+                    if (!target.flags.private) target = try vm.selectVirtual(rc, target);
+                    // Private and final methods have one implementation.
+                    const direct = declared.flags.private or declared.flags.final or vm.class(declared.class).flags.final;
+                    try quickenInvoke(vm, cls, ip, if (op == 0xb9) Quick.invokeinterface else Quick.invokevirtual, declared, target, if (direct) .none else rc);
                 },
             }
-            if (target.native != null or target.flags.native) {
-                const r = try callNative(vm, t, target, base);
-                pushResult(rg, base, target.ret, r);
-                sp = base + target.ret.slots();
-                pc += invokeLength(op);
-                continue :dispatch code[pc];
+            call_target = target;
+            call_base = base;
+            continue :dispatch Quick.call;
+        },
+        // ---- quickened invokes: the operand indexes `cls.ics`
+        Quick.invokevirtual, Quick.invokeinterface => {
+            const ic = &cls.ics.items[Quick.offsetp(ip)];
+            const base = sp - ic.arg_slots;
+            const recv: Ref = .from(s[base]);
+            if (recv == .null) {
+                sync(t, fi, pcOf(code, ip), sp);
+                return vm.throwNpe(t);
             }
-            if (target.flags.abstract) return vm.throwFmt(t, "java/lang/AbstractMethodError", "{s}.{s}", .{ vm.str(vm.class(target.class).name), vm.str(target.name) });
+            const rc = heap.classOf(recv);
+            if (ic.class != rc and ic.class != .none) {
+                // Missed: re-select and cache the new receiver class.
+                ic.target = try vm.selectVirtual(rc, ic.method);
+                ic.class = rc;
+            }
+            call_target = ic.target;
+            call_base = base;
+            continue :dispatch Quick.call;
+        },
+        Quick.invokespecial, Quick.invokestatic => |op| {
+            const ic = &cls.ics.items[Quick.offsetp(ip)];
+            const base = sp - ic.arg_slots;
+            if (op == Quick.invokespecial and s[base] == 0) {
+                sync(t, fi, pcOf(code, ip), sp);
+                return vm.throwNpe(t);
+            }
+            call_target = ic.target;
+            call_base = base;
+            continue :dispatch Quick.call;
+        },
+        // Not an opcode: the call itself, of `call_target` with arguments
+        // from `call_base`; the invoke instruction is still at `ip`.
+        Quick.call => {
+            const target = call_target;
+            const base = call_base;
+            sync(t, fi, pcOf(code, ip), sp);
+            if (vm.safepointPending()) try vm.safepoint(t);
+            var shape = target.shape;
+            if (shape == .unknown) {
+                shape = classify(target);
+                target.shape = shape;
+            }
             // Trivial bodies run here without a frame. They cannot throw:
-            // the receiver was null-checked above.
-            switch (target.shape) {
-                .normal => {},
-                .unknown => target.shape = classify(target),
+            // the receiver was null-checked by the invoke.
+            switch (shape) {
+                .unknown, .normal => {},
+                .native => {
+                    const r = try callNative(vm, t, target, base);
+                    pushResult(rg, base, target.ret, r);
+                    sp = base + target.ret.slots();
+                    ip += invokeLength(ip[0]);
+                    continue :dispatch ip[0];
+                },
+                .abstract => return vm.throwFmt(t, "java/lang/AbstractMethodError", "{s}.{s}", .{ vm.str(vm.class(target.class).name), vm.str(target.name) }),
                 .empty => {
                     sp = base;
-                    pc += invokeLength(op);
-                    continue :dispatch code[pc];
+                    ip += invokeLength(ip[0]);
+                    continue :dispatch ip[0];
                 },
                 .constant => {
                     if (target.shape_op == 0) putInt(rg, base, u32of(@as(i16, @bitCast(target.shape_off)))) else putRef(rg, base, .null);
                     sp = base + 1;
-                    pc += invokeLength(op);
-                    continue :dispatch code[pc];
+                    ip += invokeLength(ip[0]);
+                    continue :dispatch ip[0];
                 },
                 .this => {
                     sp = base + 1;
-                    pc += invokeLength(op);
-                    continue :dispatch code[pc];
+                    ip += invokeLength(ip[0]);
+                    continue :dispatch ip[0];
                 },
                 .getter => if (s[base] != 0) {
                     const obj: Ref = .from(s[base]);
@@ -1305,8 +1406,8 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
                         Quick.get_i16 => putInt(rg, base, u32of(heap.get(i16, obj, off))),
                         else => unreachable,
                     }
-                    pc += invokeLength(op);
-                    continue :dispatch code[pc];
+                    ip += invokeLength(ip[0]);
+                    continue :dispatch ip[0];
                 },
                 .setter => if (s[base] != 0) {
                     const obj: Ref = .from(s[base]);
@@ -1322,8 +1423,8 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
                         else => unreachable,
                     }
                     sp = base;
-                    pc += invokeLength(op);
-                    continue :dispatch code[pc];
+                    ip += invokeLength(ip[0]);
+                    continue :dispatch ip[0];
                 },
             }
             try pushFrameFast(vm, t, target, base);
@@ -1332,64 +1433,64 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             cls = vm.class(m.class);
             code = m.code;
             lp = base;
-            pc = 0;
+            ip = code.ptr;
             sp = base + m.max_locals;
-            continue :dispatch code[pc];
+            continue :dispatch ip[0];
         },
         0xba => { // invokedynamic
-            sync(t, fi, pc, sp);
+            sync(t, fi, pcOf(code, ip), sp);
             if (vm.safepointPending()) try vm.safepoint(t);
             const indy = @import("indy.zig");
-            const r = try indy.invokeDynamic(vm, t, cls, readU16(code, pc + 1), sp);
+            const r = try indy.invokeDynamic(vm, t, cls, readU16p(ip + 1), sp);
             sp = r;
-            pc += 5;
-            continue :dispatch code[pc];
+            ip += 5;
+            continue :dispatch ip[0];
         },
         // ---- objects
         0xbb => { // new
-            sync(t, fi, pc, sp);
+            sync(t, fi, pcOf(code, ip), sp);
             if (vm.safepointPending()) try vm.safepoint(t);
-            const cid = try vm.resolveClass(t, cls, readU16(code, pc + 1));
+            const cid = try vm.resolveClass(t, cls, readU16p(ip + 1));
             const c = vm.class(cid);
             if (c.flags.abstract or c.flags.interface) return vm.throwFmt(t, "java/lang/InstantiationError", "{s}", .{vm.str(c.name)});
             try vm.initClass(t, cid);
             putRef(rg, sp, try allocObject(vm, t, cid));
             sp += 1;
-            pc += 3;
-            continue :dispatch code[pc];
+            ip += 3;
+            continue :dispatch ip[0];
         },
         0xbc => { // newarray
-            sync(t, fi, pc, sp);
+            sync(t, fi, pcOf(code, ip), sp);
             if (vm.safepointPending()) try vm.safepoint(t);
-            const kind = Kind.fromAtype(code[pc + 1]) orelse return error.InternalError;
+            const kind = Kind.fromAtype(ip[1]) orelse return error.InternalError;
             const len = i32of(s[sp - 1]);
             const arr = try vm.newPrimitiveArray(t, kind, len);
             putRef(rg, sp - 1, arr);
-            pc += 2;
-            continue :dispatch code[pc];
+            ip += 2;
+            continue :dispatch ip[0];
         },
         0xbd => { // anewarray
-            sync(t, fi, pc, sp);
+            sync(t, fi, pcOf(code, ip), sp);
             if (vm.safepointPending()) try vm.safepoint(t);
-            const comp = try vm.resolveClass(t, cls, readU16(code, pc + 1));
+            const comp = try vm.resolveClass(t, cls, readU16p(ip + 1));
             const ac = vm.arrayClassOf(comp) catch return error.InternalError;
             const arr = try vm.newArray(t, ac, i32of(s[sp - 1]));
             putRef(rg, sp - 1, arr);
-            pc += 3;
-            continue :dispatch code[pc];
+            ip += 3;
+            continue :dispatch ip[0];
         },
         0xbe => { // arraylength
             const arr: Ref = .from(s[sp - 1]);
             if (arr == .null) {
-                sync(t, fi, pc, sp);
+                sync(t, fi, pcOf(code, ip), sp);
                 return vm.throwNpe(t);
             }
             putInt(rg, sp - 1, heap.arrayLength(arr));
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0xbf => { // athrow
-            sync(t, fi, pc, sp);
+            sync(t, fi, pcOf(code, ip), sp);
             const exc: Ref = .from(s[sp - 1]);
             if (exc == .null) return vm.throwNpe(t);
             t.exception = exc;
@@ -1399,11 +1500,11 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             const obj: Ref = .from(s[sp - 1]);
             if (obj == .null) {
                 if (op == 0xc1) putInt(rg, sp - 1, 0);
-                pc += 3;
-                continue :dispatch code[pc];
+                ip += 3;
+                continue :dispatch ip[0];
             }
-            sync(t, fi, pc, sp);
-            const target = try vm.resolveClass(t, cls, readU16(code, pc + 1));
+            sync(t, fi, pcOf(code, ip), sp);
+            const target = try vm.resolveClass(t, cls, readU16p(ip + 1));
             const ok = vm.isAssignable(heap.classOf(obj), target);
             if (op == 0xc1) {
                 putInt(rg, sp - 1, @intFromBool(ok));
@@ -1412,26 +1513,26 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
                     dotted(vm, heap.classOf(obj)), dotted(vm, target),
                 });
             }
-            pc += 3;
-            continue :dispatch code[pc];
+            ip += 3;
+            continue :dispatch ip[0];
         },
         0xc2 => { // monitorenter: may block, so the object stays on the stack meanwhile
-            sync(t, fi, pc, sp);
+            sync(t, fi, pcOf(code, ip), sp);
             try threads.enter(vm, t, &s[sp - 1]);
             sp -= 1;
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0xc3 => { // monitorexit
-            sync(t, fi, pc, sp);
+            sync(t, fi, pcOf(code, ip), sp);
             try threads.exit(vm, t, .from(s[sp - 1]));
             sp -= 1;
-            pc += 1;
-            continue :dispatch code[pc];
+            ip += 1;
+            continue :dispatch ip[0];
         },
         0xc4 => { // wide
-            const op = code[pc + 1];
-            const idx = lp + readU16(code, pc + 2);
+            const op = ip[1];
+            const idx = lp + readU16p(ip + 2);
             switch (op) {
                 0x15, 0x17 => {
                     putInt(rg, sp, s[idx]);
@@ -1458,24 +1559,24 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
                     copySlot(rg, idx, sp);
                 },
                 0x84 => {
-                    s[idx] = u32of(i32of(s[idx]) +% readI16(code, pc + 4));
-                    pc += 6;
-                    continue :dispatch code[pc];
+                    s[idx] = u32of(i32of(s[idx]) +% readI16p(ip + 4));
+                    ip += 6;
+                    continue :dispatch ip[0];
                 },
                 0xa9 => {
-                    pc = s[idx];
-                    continue :dispatch code[pc];
+                    ip = code.ptr + s[idx];
+                    continue :dispatch ip[0];
                 },
                 else => return error.InternalError,
             }
-            pc += 4;
-            continue :dispatch code[pc];
+            ip += 4;
+            continue :dispatch ip[0];
         },
         0xc5 => { // multianewarray
-            sync(t, fi, pc, sp);
+            sync(t, fi, pcOf(code, ip), sp);
             if (vm.safepointPending()) try vm.safepoint(t);
-            const ac = try vm.resolveClass(t, cls, readU16(code, pc + 1));
-            const dims = code[pc + 3];
+            const ac = try vm.resolveClass(t, cls, readU16p(ip + 1));
+            const dims = ip[3];
             const counts = s[sp - dims .. sp];
             for (counts) |cnt| if (i32of(cnt) < 0)
                 return vm.throwFmt(t, "java/lang/NegativeArraySizeException", "{d}", .{i32of(cnt)});
@@ -1483,17 +1584,17 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             sp -= dims;
             putRef(rg, sp, arr);
             sp += 1;
-            pc += 4;
-            continue :dispatch code[pc];
+            ip += 4;
+            continue :dispatch ip[0];
         },
         // ---- quickened getfield: objectref -> value
         Quick.get_i32, Quick.get_ref, Quick.get_i64, Quick.get_i8, Quick.get_u16, Quick.get_i16 => |op| {
             const obj: Ref = .from(s[sp - 1]);
             if (obj == .null) {
-                sync(t, fi, pc, sp);
+                sync(t, fi, pcOf(code, ip), sp);
                 return vm.throwNpe(t);
             }
-            const off = Quick.offset(code, pc);
+            const off = Quick.offsetp(ip);
             switch (op) {
                 Quick.get_i32 => putInt(rg, sp - 1, heap.get(u32, obj, off)),
                 Quick.get_ref => putRef(rg, sp - 1, heap.getRef(obj, off)),
@@ -1506,8 +1607,8 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
                 Quick.get_i16 => putInt(rg, sp - 1, u32of(heap.get(i16, obj, off))),
                 else => unreachable,
             }
-            pc += 3;
-            continue :dispatch code[pc];
+            ip += 3;
+            continue :dispatch ip[0];
         },
         // ---- aload_0 + quickened getfield
         Quick.a0_get_i32...Quick.a0_get_i16 => |op| {
@@ -1515,10 +1616,10 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             if (obj == .null) { // run them apart: the getfield throws at its own pc
                 copySlot(rg, sp, lp);
                 sp += 1;
-                pc += 1;
-                continue :dispatch code[pc];
+                ip += 1;
+                continue :dispatch ip[0];
             }
-            const off = Quick.offset(code, pc + 1);
+            const off = Quick.offsetp(ip + 1);
             switch (op - Quick.a0_fuse) {
                 Quick.get_i32 => putInt(rg, sp, heap.get(u32, obj, off)),
                 Quick.get_ref => putRef(rg, sp, heap.getRef(obj, off)),
@@ -1532,17 +1633,17 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
                 else => unreachable,
             }
             sp += 1;
-            pc += 4;
-            continue :dispatch code[pc];
+            ip += 4;
+            continue :dispatch ip[0];
         },
         // ---- quickened putfield: objectref, value ->
         Quick.put_i32, Quick.put_ref, Quick.put_u8, Quick.put_bool, Quick.put_u16 => |op| {
             const obj: Ref = .from(s[sp - 2]);
             if (obj == .null) {
-                sync(t, fi, pc, sp);
+                sync(t, fi, pcOf(code, ip), sp);
                 return vm.throwNpe(t);
             }
-            const off = Quick.offset(code, pc);
+            const off = Quick.offsetp(ip);
             const v = s[sp - 1];
             switch (op) {
                 Quick.put_i32 => heap.set(u32, obj, off, v),
@@ -1553,22 +1654,23 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
                 else => unreachable,
             }
             sp -= 2;
-            pc += 3;
-            continue :dispatch code[pc];
+            ip += 3;
+            continue :dispatch ip[0];
         },
         Quick.put_i64 => {
             const obj: Ref = .from(s[sp - 3]);
             if (obj == .null) {
-                sync(t, fi, pc, sp);
+                sync(t, fi, pcOf(code, ip), sp);
                 return vm.throwNpe(t);
             }
-            heap.set(u64, obj, Quick.offset(code, pc), getLong(rg, sp - 2));
+            heap.set(u64, obj, Quick.offsetp(ip), getLong(rg, sp - 2));
             sp -= 3;
-            pc += 3;
-            continue :dispatch code[pc];
+            ip += 3;
+            continue :dispatch ip[0];
         },
-        else => |op| {
-            sync(t, fi, pc, sp);
+        // Every byte value has a prong, so dispatch needs no range check.
+        0xca, 0xe1...0xfd, 0xff => |op| {
+            sync(t, fi, pcOf(code, ip), sp);
             return vm.throwFmt(t, "java/lang/VerifyError", "bad opcode 0x{x} in {s}.{s}", .{ op, vm.str(cls.name), vm.str(m.name) });
         },
     }

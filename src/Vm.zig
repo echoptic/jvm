@@ -154,12 +154,27 @@ pub const Class = struct {
     extra: ?*const classfile.Extra = null,
     /// Unsafe.defineAnonymousClass: the host class.
     host: ClassId = .none,
+    /// Call sites of this class's code that the interpreter quickened:
+    /// a quick invoke's operand indexes this list (see interp.zig).
+    ics: std.ArrayList(InlineCache) = .empty,
 
     pub const State = enum(u8) { linked, initializing, initialized, failed };
 
     pub fn isInterface(c: *const Class) bool {
         return c.flags.interface;
     }
+};
+
+/// A quickened call site: the resolved method and, for virtual and
+/// interface calls, the receiver class last seen and its implementation.
+pub const InlineCache = struct {
+    /// What the constant pool entry resolved to.
+    method: *Method,
+    /// The method to run when the receiver's class is `class`, or always
+    /// when `class` is `.none` (static, special and final targets).
+    target: *Method,
+    class: ClassId,
+    arg_slots: u16,
 };
 
 pub const Field = struct {
@@ -215,6 +230,9 @@ pub const Method = struct {
         constant,
         /// `return this`.
         this,
+        /// Native (or an intrinsic): run through `callNative`.
+        native,
+        abstract,
     };
 
     /// Signature-polymorphic MethodHandle methods (see invoke.zig).
@@ -399,6 +417,7 @@ pub fn destroy(vm: *Vm) void {
     vm.class_path.deinit();
     vm.heap.deinit();
     vm.strings.deinit(gpa);
+    for (vm.classes.items) |c| c.ics.deinit(gpa);
     vm.classes.deinit(gpa);
     vm.class_map.deinit(gpa);
     vm.boot_packages.deinit(gpa);
@@ -1417,6 +1436,13 @@ pub const Pending = struct {
 
 pub inline fn safepointPending(vm: *const Vm) bool {
     return vm.heap.gc_requested or vm.pending.load(.monotonic) != 0;
+}
+
+/// The check on backward branches. A GC request is left to the next call
+/// or allocation: it comes from this thread's own allocation and the heap
+/// is not full yet (a full heap collects at the allocation itself).
+pub inline fn branchPending(vm: *const Vm) bool {
+    return vm.pending.load(.monotonic) != 0;
 }
 
 /// Serve pending requests. The caller has synced its frame.
