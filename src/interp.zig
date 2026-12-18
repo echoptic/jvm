@@ -121,15 +121,20 @@ fn fcmp(a: f64, b: f64, nan_result: i32) i32 {
 
 /// pushFrame's common case, inlined into the call path: room on the slot
 /// stack and in the frame list, not synchronized.
-inline fn pushFrameFast(vm: *Vm, t: *Thread, m: *Method, locals: u32) Error!void {
+inline fn pushFrameFast(vm: *Vm, t: *Thread, m: *Method, locals: u32, ret: [*]u8) Error!void {
     const need = @as(u64, locals) + m.max_locals + m.max_stack + 4;
     if (need > t.slots.len - Thread.stack_reserve or t.frames.items.len == t.frames.capacity or m.flags.synchronized)
-        return pushFrame(vm, t, m, locals);
+        return pushFrameRet(vm, t, m, locals, ret);
     // Locals past the arguments may hold stale reference tags; there are
     // usually only a few, so a plain loop beats a memset call.
     var i = locals + m.arg_slots;
     while (i < locals + m.max_locals) : (i += 1) t.tags[i] = 0;
-    t.frames.appendAssumeCapacity(.{ .method = m, .pc = 0, .locals = locals, .sp = locals + m.max_locals });
+    t.frames.appendAssumeCapacity(.{ .method = m, .pc = 0, .locals = locals, .sp = locals + m.max_locals, .ret = ret });
+}
+
+fn pushFrameRet(vm: *Vm, t: *Thread, m: *Method, locals: u32, ret: [*]u8) Error!void {
+    try pushFrame(vm, t, m, locals);
+    t.frames.items[t.frames.items.len - 1].ret = ret;
 }
 
 fn pushFrame(vm: *Vm, t: *Thread, m: *Method, locals: u32) Error!void {
@@ -467,6 +472,7 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
     // The operands of `Quick.call`.
     var call_target: *Method = undefined;
     var call_base: u32 = undefined;
+    var call_len: u32 = undefined;
 
     // Persist pc/sp before anything that may run Java code (class init,
     // exception construction, natives) or unwind.
@@ -1215,17 +1221,17 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
                 sync(t, fi, pcOf(code, ip), sp);
                 try threads.exit(vm, t, t.frames.items[fi].lock);
             }
-            _ = t.frames.pop();
-            if (t.frames.items.len <= base_depth) return;
-            const caller = &t.frames.items[t.frames.items.len - 1];
+            const ret = t.frames.items[fi].ret;
+            t.frames.items.len = fi;
+            if (fi <= base_depth) return;
+            fi -= 1;
+            const caller = &t.frames.items[fi];
             caller.sp = lp + ret_slots;
-            caller.pc += invokeLength(caller.method.code[caller.pc]);
-            fi = t.frames.items.len - 1;
             m = caller.method;
             cls = vm.class(m.class);
             code = m.code;
             lp = caller.locals;
-            ip = code.ptr + caller.pc;
+            ip = ret;
             sp = caller.sp;
             continue :dispatch ip[0];
         },
@@ -1372,6 +1378,7 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
                 // method the handle stands for (never quickened).
                 call_target = try @import("invoke.zig").polyTarget(vm, t, target, base);
                 call_base = base;
+                call_len = invokeLength(op);
                 continue :dispatch Quick.call;
             }
             switch (op) {
@@ -1407,10 +1414,11 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             }
             call_target = target;
             call_base = base;
+            call_len = invokeLength(op);
             continue :dispatch Quick.call;
         },
         // ---- quickened invokes: the operand indexes `cls.ics`
-        Quick.invokevirtual, Quick.invokeinterface => {
+        inline Quick.invokevirtual, Quick.invokeinterface => |op| {
             const ic = &cls.ics.items[Quick.offsetp(ip)];
             const base = sp - ic.arg_slots;
             const recv: Ref = .from(s[base]);
@@ -1426,6 +1434,7 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             }
             call_target = ic.target;
             call_base = base;
+            call_len = if (op == Quick.invokeinterface) 5 else 3;
             continue :dispatch Quick.call;
         },
         inline Quick.invokespecial, Quick.invokestatic => |op| {
@@ -1437,6 +1446,7 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             }
             call_target = ic.target;
             call_base = base;
+            call_len = 3;
             continue :dispatch Quick.call;
         },
         // Not an opcode: the call itself, of `call_target` with arguments
@@ -1459,24 +1469,24 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
                     const r = try callNative(vm, t, target, base);
                     pushResult(rg, base, target.ret, r);
                     sp = base + target.ret.slots();
-                    ip += invokeLength(ip[0]);
+                    ip += call_len;
                     continue :dispatch ip[0];
                 },
                 .abstract => return vm.throwFmt(t, "java/lang/AbstractMethodError", "{s}.{s}", .{ vm.str(vm.class(target.class).name), vm.str(target.name) }),
                 .empty => {
                     sp = base;
-                    ip += invokeLength(ip[0]);
+                    ip += call_len;
                     continue :dispatch ip[0];
                 },
                 .constant => {
                     if (target.shape_op == 0) putInt(rg, base, u32of(@as(i16, @bitCast(target.shape_off)))) else putRef(rg, base, .null);
                     sp = base + 1;
-                    ip += invokeLength(ip[0]);
+                    ip += call_len;
                     continue :dispatch ip[0];
                 },
                 .this => {
                     sp = base + 1;
-                    ip += invokeLength(ip[0]);
+                    ip += call_len;
                     continue :dispatch ip[0];
                 },
                 .getter => if (s[base] != 0) {
@@ -1495,7 +1505,7 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
                         Quick.get_i16 => putInt(rg, base, u32of(heap.get(i16, obj, off))),
                         else => unreachable,
                     }
-                    ip += invokeLength(ip[0]);
+                    ip += call_len;
                     continue :dispatch ip[0];
                 },
                 .setter => if (s[base] != 0) {
@@ -1512,11 +1522,11 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
                         else => unreachable,
                     }
                     sp = base;
-                    ip += invokeLength(ip[0]);
+                    ip += call_len;
                     continue :dispatch ip[0];
                 },
             }
-            try pushFrameFast(vm, t, target, base);
+            try pushFrameFast(vm, t, target, base, ip + call_len);
             fi = t.frames.items.len - 1;
             m = target;
             cls = vm.class(m.class);

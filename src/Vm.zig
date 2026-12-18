@@ -263,6 +263,8 @@ pub const Frame = struct {
     sp: u32,
     /// The object locked by a synchronized method (a GC root), or null.
     lock: Ref = .null,
+    /// Interpreted calls: where the caller continues (after its invoke).
+    ret: [*]u8 = undefined,
 };
 
 pub const Thread = struct {
