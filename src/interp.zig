@@ -320,9 +320,10 @@ const Quick = struct {
     const ldc_w_i32 = 0xe7;
     const ldc_str = 0xe8;
     const ldc_w_str = 0xe9;
-    /// Of a resolved class (`new`: of an initialized one).
+    /// Of a resolved class; the operand indexes the class's `casts`.
     const checkcast = 0xea;
     const instanceof = 0xeb;
+    /// Of an initialized class.
     const new = 0xec;
     /// Not in code: the dispatch target that performs a call.
     const call = 0xfe;
@@ -1243,7 +1244,7 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             const st = vm.class(f.class).statics;
             // Once the class is initialized, the quick forms address the
             // static's slot directly.
-            if (vm.class(f.class).state == .initialized and cls.quick_statics.items.len <= 0xffff) {
+            if ((f.class == m.class or vm.class(f.class).state == .initialized) and cls.quick_statics.items.len <= 0xffff) {
                 const q: u8 = if (op == 0xb2) switch (f.kind) {
                     .long, .double => Quick.getstatic_i64,
                     .ref => Quick.getstatic_ref,
@@ -1386,8 +1387,9 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
                     if (!target.flags.static) return vm.throwFmt(t, "java/lang/IncompatibleClassChangeError", "{s}", .{vm.str(target.name)});
                     if (target.class != m.class) try vm.initClass(t, target.class);
                     // The quick form skips the initialization check, so
-                    // only once <clinit> has finished (not while it runs).
-                    if (vm.class(target.class).state == .initialized)
+                    // only once <clinit> has finished (not while it runs),
+                    // or for the method's own class, which is never checked.
+                    if (target.class == m.class or vm.class(target.class).state == .initialized)
                         try quickenInvoke(vm, cls, ip, Quick.invokestatic, target, target, .none);
                 },
                 0xb7 => { // invokespecial
@@ -1613,8 +1615,23 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
                 continue :dispatch ip[0];
             }
             sync(t, fi, pcOf(code, ip), sp);
-            _ = try vm.resolveClass(t, cls, readU16p(ip + 1));
-            ip[0] = if (op == 0xc0) Quick.checkcast else Quick.instanceof;
+            const target = try vm.resolveClass(t, cls, readU16p(ip + 1));
+            if (cls.casts.items.len <= 0xffff) {
+                const idx: u16 = @intCast(cls.casts.items.len);
+                try cls.casts.append(vm.gpa, .{ .target = target, .last = target });
+                std.mem.writeInt(u16, ip[1..3], idx, .little);
+                ip[0] = if (op == 0xc0) Quick.checkcast else Quick.instanceof;
+                continue :dispatch ip[0];
+            }
+            const ok = vm.isAssignable(heap.classOf(obj), target);
+            if (op == 0xc1) {
+                putInt(rg, sp - 1, @intFromBool(ok));
+            } else if (!ok) {
+                return vm.throwFmt(t, "java/lang/ClassCastException", "{f} cannot be cast to {f}", .{
+                    dotted(vm, heap.classOf(obj)), dotted(vm, target),
+                });
+            }
+            ip += 3;
             continue :dispatch ip[0];
         },
         // ---- checkcast/instanceof of a resolved class
@@ -1625,9 +1642,12 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
                 ip += 3;
                 continue :dispatch ip[0];
             }
-            const target: types.ClassId = .from(cls.cp.data(readU16p(ip + 1)));
+            const cc = &cls.casts.items[Quick.offsetp(ip)];
+            const target = cc.target;
             const rc = heap.classOf(obj);
-            const ok = rc == target or vm.isAssignable(rc, target);
+            // `last` is the class that passed last time (or the target).
+            const ok = rc == cc.last or vm.isAssignable(rc, target);
+            if (ok) cc.last = rc;
             if (op == Quick.instanceof) {
                 putInt(rg, sp - 1, @intFromBool(ok));
             } else if (!ok) {

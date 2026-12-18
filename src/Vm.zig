@@ -159,6 +159,8 @@ pub const Class = struct {
     ics: std.ArrayList(InlineCache) = .empty,
     /// Static slots that quickened getstatic/putstatic address.
     quick_statics: std.ArrayList([*]u32) = .empty,
+    /// Quickened checkcast/instanceof sites.
+    casts: std.ArrayList(CastCache) = .empty,
 
     pub const State = enum(u8) { linked, initializing, initialized, failed };
 
@@ -177,6 +179,13 @@ pub const InlineCache = struct {
     target: *Method,
     class: ClassId,
     arg_slots: u16,
+};
+
+/// A quickened checkcast/instanceof: its class, and the last class of an
+/// object that passed (a subclass or implementation of `target`).
+pub const CastCache = struct {
+    target: ClassId,
+    last: ClassId,
 };
 
 pub const Field = struct {
@@ -424,6 +433,7 @@ pub fn destroy(vm: *Vm) void {
     for (vm.classes.items) |c| {
         c.ics.deinit(gpa);
         c.quick_statics.deinit(gpa);
+        c.casts.deinit(gpa);
     }
     vm.classes.deinit(gpa);
     vm.class_map.deinit(gpa);
