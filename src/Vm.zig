@@ -136,6 +136,8 @@ pub const Class = struct {
     all_interfaces: []const ClassId = &.{},
     fields: []Field = &.{},
     methods: []Method = &.{},
+    /// Parallel to `methods` (or empty when no method has any).
+    method_cold: []Method.Cold = &.{},
     /// Instance size in words (header included).
     object_words: u32 = 1,
     object_bytes: u32 = 4,
@@ -219,14 +221,9 @@ pub const Method = struct {
     shape_op: u8 = 0,
     shape_off: u16 = 0,
     poly: Poly = .none,
-    /// @LambdaForm$Hidden: left out of stack traces and caller lookups.
-    hidden: bool = false,
     /// Mutable: the interpreter quickens resolved instructions in place.
     code: []u8 = &.{},
-    handlers: []const classfile.Handler = &.{},
-    lines: []const classfile.LineEntry = &.{},
     native: ?NativeFn = null,
-    extra: ?*const classfile.Extra = null,
 
     pub const no_vtable = std.math.maxInt(u16);
 
@@ -249,19 +246,43 @@ pub const Method = struct {
     /// Signature-polymorphic MethodHandle methods (see invoke.zig).
     pub const Poly = enum(u8) { none, invoke_basic, link_static, link_special, link_virtual, link_interface, invoke_exact, invoke_generic };
 
+    /// What calls and returns do not read, kept apart (`Vm.cold`) so that
+    /// a Method is 56 bytes instead of 104: a call touches fewer cache
+    /// lines. Classes hold them in `Class.method_cold`, parallel to
+    /// `Class.methods`.
+    pub const Cold = struct {
+        handlers: []const classfile.Handler = &.{},
+        lines: []const classfile.LineEntry = &.{},
+        extra: ?*const classfile.Extra = null,
+        /// @LambdaForm$Hidden: left out of stack traces and caller lookups.
+        hidden: bool = false,
+
+        pub const none: Cold = .{};
+    };
+
     pub fn isStatic(m: *const Method) bool {
         return m.flags.static;
     }
-    pub fn lineFor(m: *const Method, pc: u32) i32 {
-        var best: i32 = -1;
-        var best_pc: u32 = 0;
-        for (m.lines) |l| if (l.pc <= pc and l.pc >= best_pc) {
-            best = l.line;
-            best_pc = l.pc;
-        };
-        return best;
-    }
 };
+
+/// The rarely used parts of `m` (empty for synthesized methods).
+pub fn cold(vm: *const Vm, m: *const Method) *const Method.Cold {
+    const c = vm.class(m.class);
+    if (c.method_cold.len == 0) return &Method.Cold.none;
+    const i = (@intFromPtr(m) -% @intFromPtr(c.methods.ptr)) / @sizeOf(Method);
+    return if (i < c.method_cold.len and &c.methods[i] == m) &c.method_cold[i] else &Method.Cold.none;
+}
+
+/// The source line of bytecode index `pc` in `m`, or -1.
+pub fn lineFor(vm: *const Vm, m: *const Method, pc: u32) i32 {
+    var best: i32 = -1;
+    var best_pc: u32 = 0;
+    for (vm.cold(m).lines) |l| if (l.pc <= pc and l.pc >= best_pc) {
+        best = l.line;
+        best_pc = l.pc;
+    };
+    return best;
+}
 
 pub const Frame = struct {
     method: *Method,
@@ -803,10 +824,15 @@ fn layoutFields(vm: *Vm, c: *Class, super: ?*Class, infos: []const classfile.Fie
 
 fn createMethods(vm: *Vm, c: *Class, infos: []const classfile.MethodInfo) !void {
     const methods = try vm.arena.alloc(Method, infos.len);
+    const any_cold = for (infos) |info| {
+        if (info.code != null or info.extra != null) break true;
+    } else false;
+    const colds: []Method.Cold = if (any_cold) try vm.arena.alloc(Method.Cold, infos.len) else &.{};
     const has_natives = natives.classHasNatives(vm.str(c.name));
     var hidden_annotation: ?Str = null;
     var hidden_looked_up = false;
-    for (methods, infos) |*m, info| {
+    for (methods, infos, 0..) |*m, info, mi| {
+        if (any_cold) colds[mi] = .{ .extra = info.extra };
         const desc = vm.str(info.desc);
         const sig = parseSignature(desc);
         m.* = .{
@@ -817,14 +843,13 @@ fn createMethods(vm: *Vm, c: *Class, infos: []const classfile.MethodInfo) !void 
             .class = c.id,
             .id = @fromBackingInt(@intCast(@as(u32, @intCast(vm.methods.items.len)))),
             .arg_slots = sig.arg_slots + @intFromBool(!info.flags.static),
-            .extra = info.extra,
         };
         if (info.code) |code| {
             m.max_stack = code.max_stack;
             m.max_locals = code.max_locals;
             m.code = code.bytecode;
-            m.handlers = code.handlers;
-            m.lines = code.lines;
+            colds[mi].handlers = code.handlers;
+            colds[mi].lines = code.lines;
         }
         if (info.extra) |extra| if (extra.annotations.len > 0) {
             if (!hidden_looked_up) {
@@ -832,7 +857,7 @@ fn createMethods(vm: *Vm, c: *Class, infos: []const classfile.MethodInfo) !void 
                 hidden_looked_up = true;
             }
             if (hidden_annotation) |hidden|
-                m.hidden = invoke.hasAnnotation(&c.cp, extra.annotations, hidden);
+                colds[mi].hidden = invoke.hasAnnotation(&c.cp, extra.annotations, hidden);
         };
         if (has_natives) m.native = natives.lookup(vm.str(c.name), vm.str(m.name), desc);
         if (m.native == null and info.flags.native) {
@@ -843,6 +868,7 @@ fn createMethods(vm: *Vm, c: *Class, infos: []const classfile.MethodInfo) !void 
         try vm.methods.append(vm.gpa, m);
     }
     c.methods = methods;
+    c.method_cold = colds;
 }
 
 pub const Signature = struct { arg_slots: u16, ret: Kind };
@@ -1496,7 +1522,7 @@ pub fn dumpThread(vm: *Vm, t: *Thread) void {
         i -= 1;
         const f = t.frames.items[i];
         const m = f.method;
-        std.debug.print("\tat {s}.{s}{s} (pc {d}, line {d})\n", .{ vm.str(vm.class(m.class).name), vm.str(m.name), vm.str(m.desc), f.pc, m.lineFor(f.pc) });
+        std.debug.print("\tat {s}.{s}{s} (pc {d}, line {d})\n", .{ vm.str(vm.class(m.class).name), vm.str(m.name), vm.str(m.desc), f.pc, vm.lineFor(m, f.pc) });
     }
 }
 

@@ -120,7 +120,7 @@ fn methodModifiers(m: *const Method) i32 {
 
 /// Is `m` annotated @sun.reflect.CallerSensitive?
 fn callerSensitive(vm: *Vm, m: *const Method) bool {
-    const extra = m.extra orelse return false;
+    const extra = vm.cold(m).extra orelse return false;
     const want = vm.strings.find("Lsun/reflect/CallerSensitive;") orelse return false;
     return hasAnnotation(&vm.class(m.class).cp, extra.annotations, want);
 }

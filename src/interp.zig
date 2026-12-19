@@ -242,7 +242,7 @@ fn unwind(vm: *Vm, t: *Thread, base_depth: usize) Error!bool {
     while (t.frames.items.len > base_depth) {
         const f = &t.frames.items[t.frames.items.len - 1];
         const m = f.method;
-        for (m.handlers) |h| {
+        for (vm.cold(m).handlers) |h| {
             if (f.pc < h.start_pc or f.pc >= h.end_pc) continue;
             if (h.catch_type != 0) {
                 const cls = vm.class(m.class);

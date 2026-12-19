@@ -217,7 +217,7 @@ fn dumpThreads(vm: *Vm, t: *Thread, args: []u32) Error!u64 {
         const target = try threadOf(vm, jt);
         var shown: u32 = 0;
         if (target) |x| {
-            for (x.frames.items) |f| shown += @intFromBool(!f.method.hidden and f.method.poly == .none);
+            for (x.frames.items) |f| shown += @intFromBool(!vm.cold(f.method).hidden and f.method.poly == .none);
             // The caller's own stack starts below this native.
             if (x == t and shown > 0) shown -= 1;
         }
@@ -228,7 +228,7 @@ fn dumpThreads(vm: *Vm, t: *Thread, args: []u32) Error!u64 {
             while (k > 0 and j < shown) {
                 k -= 1;
                 const f = x.frames.items[k];
-                if (f.method.hidden or f.method.poly != .none) continue;
+                if (vm.cold(f.method).hidden or f.method.poly != .none) continue;
                 const ste = try natives.newStackTraceElement(vm, t, f.method, f.pc);
                 vm.heap.arraySetRef(vm.handle(arr_h), j, ste.raw());
                 j += 1;

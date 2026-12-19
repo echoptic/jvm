@@ -997,10 +997,10 @@ fn declaredMethods(vm: *Vm, t: *Thread, args: []u32, ctors: bool) Error!u64 {
         const desc = vm.str(m.desc);
         const obj_h = try vm.pushHandle(try vm.newObject(t, rcls));
         const params_h = try vm.pushHandle(try paramTypes(vm, t, vm.class(cid).loader, desc));
-        const exc_h = try vm.pushHandle(try exceptionTypes(vm, t, cid, m.extra));
-        const sig_h = try vm.pushHandle(try signatureString(vm, m.extra));
-        const ann_h = try vm.pushHandle(try annotationBytes(vm, t, m.extra, .annotations));
-        const pann_h = try vm.pushHandle(try annotationBytes(vm, t, m.extra, .param_annotations));
+        const exc_h = try vm.pushHandle(try exceptionTypes(vm, t, cid, vm.cold(m).extra));
+        const sig_h = try vm.pushHandle(try signatureString(vm, vm.cold(m).extra));
+        const ann_h = try vm.pushHandle(try annotationBytes(vm, t, vm.cold(m).extra, .annotations));
+        const pann_h = try vm.pushHandle(try annotationBytes(vm, t, vm.cold(m).extra, .param_annotations));
         const flags: u16 = @backingInt(m.flags);
         const slot: i32 = @intCast(@backingInt(m.id));
         if (ctors) {
@@ -1013,7 +1013,7 @@ fn declaredMethods(vm: *Vm, t: *Thread, args: []u32, ctors: bool) Error!u64 {
             });
         } else {
             const name_h = try vm.pushHandle(try vm.internedString(vm.str(m.name)));
-            const def_h = try vm.pushHandle(try annotationBytes(vm, t, m.extra, .annotation_default));
+            const def_h = try vm.pushHandle(try annotationBytes(vm, t, vm.cold(m).extra, .annotation_default));
             const ret_end = std.mem.findScalar(u8, desc, ')').? + 1;
             const ret_ref = try typeMirror(vm, t, vm.class(cid).loader, desc[ret_end..]);
             _ = try vm.call(t, ctor, &.{
@@ -1134,7 +1134,7 @@ fn methodInvoke0(vm: *Vm, t: *Thread, args: []u32) Error!u64 {
 /// accessors (subclasses of sun.reflect.MethodAccessorImpl) and method
 /// handle internals.
 fn ignoredBySecurityWalk(vm: *Vm, m: *const Vm.Method) bool {
-    if (m.hidden or m.poly != .none) return true;
+    if (vm.cold(m).hidden or m.poly != .none) return true;
     const cname = vm.str(vm.class(m.class).name);
     if (std.mem.eql(u8, cname, "java/lang/reflect/Method")) return std.mem.eql(u8, vm.str(m.name), "invoke");
     if (!std.mem.startsWith(u8, cname, "sun/reflect/")) return false;
@@ -1227,7 +1227,7 @@ fn throwableFillInStackTrace(vm: *Vm, t: *Thread, args: []u32) Error!u64 {
     }
     // LambdaForm internals are hidden, as in HotSpot without -XX:+ShowHiddenFrames.
     var shown: usize = 0;
-    for (frames[0..top]) |f| shown += @intFromBool(!f.method.hidden and f.method.poly == .none);
+    for (frames[0..top]) |f| shown += @intFromBool(!vm.cold(f.method).hidden and f.method.poly == .none);
     // The innermost frames only, as HotSpot's MaxJavaStackTraceDepth.
     shown = @min(shown, max_trace_depth);
     const arr = try vm.newPrimitiveArray(t, .int, @intCast(shown * 2));
@@ -1237,7 +1237,7 @@ fn throwableFillInStackTrace(vm: *Vm, t: *Thread, args: []u32) Error!u64 {
     while (k > 0 and i < shown) {
         k -= 1;
         const f = t.frames.items[k];
-        if (f.method.hidden or f.method.poly != .none) continue;
+        if (vm.cold(f.method).hidden or f.method.poly != .none) continue;
         data[2 * i] = @backingInt(f.method.id);
         data[2 * i + 1] = f.pc;
         i += 1;
@@ -1274,7 +1274,7 @@ pub fn newStackTraceElement(vm: *Vm, t: *Thread, m: *const Vm.Method, pc: u32) E
     const cls_h = try vm.pushHandle(try vm.newString(t, cname));
     const name_h = try vm.pushHandle(try vm.internedString(vm.str(m.name)));
     const file: Ref = if (c.source_file == .empty) .null else try vm.internedString(vm.str(c.source_file));
-    const line: i32 = if (m.flags.native) -2 else m.lineFor(pc);
+    const line: i32 = if (m.flags.native) -2 else vm.lineFor(m, pc);
     const ctor = vm.findDeclaredMethod(ste, vm.names.init, try vm.intern("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V")) orelse return error.InternalError;
     _ = try vm.call(t, ctor, &.{
         .{ .ref = vm.handle(obj_h) }, .{ .ref = vm.handle(cls_h) }, .{ .ref = vm.handle(name_h) }, .{ .ref = file }, .{ .int = line },

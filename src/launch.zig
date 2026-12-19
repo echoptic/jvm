@@ -265,7 +265,7 @@ pub fn reportFatal(vm: *Vm, what: []const u8, err: anyerror) void {
             var k: usize = 0;
             while (k + 1 < data.len) : (k += 2) {
                 const m = vm.methods.items[data[k]];
-                std.debug.print("\tat {s}.{s} (line {d})\n", .{ vm.str(vm.class(m.class).name), vm.str(m.name), m.lineFor(data[k + 1]) });
+                std.debug.print("\tat {s}.{s} (line {d})\n", .{ vm.str(vm.class(m.class).name), vm.str(m.name), vm.lineFor(m, data[k + 1]) });
             }
         }
     } else {
