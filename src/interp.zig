@@ -325,6 +325,10 @@ const Quick = struct {
     const instanceof = 0xeb;
     /// Of an initialized class.
     const new = 0xec;
+    /// lookupswitch with its operands in native byte order (its binary
+    /// search reads many keys; tableswitch reads three words, and the same
+    /// rewrite of it measured no faster).
+    const lookupswitch = 0xed;
     /// Not in code: the dispatch target that performs a call.
     const call = 0xfe;
 
@@ -1187,21 +1191,29 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             ip = jump(ip, off);
             continue :dispatch ip[0];
         },
-        0xab => { // lookupswitch
+        0xab => { // lookupswitch: rewrite the operands to native byte order
             const base = (pcOf(code, ip) + 4) & ~@as(u32, 3);
-            const default = readI32(code, base);
-            const npairs: u32 = @intCast(readI32(code, base + 4));
+            const words = 2 + 2 * @as(u32, @bitCast(readI32(code, base + 4)));
+            for (0..words) |k| {
+                const at = base + 4 * @as(u32, @intCast(k));
+                std.mem.writeInt(i32, code[at..][0..4], readI32(code, at), .little);
+            }
+            ip[0] = Quick.lookupswitch;
+            continue :dispatch ip[0];
+        },
+        Quick.lookupswitch => { // default, npairs, (key, offset)* (native order)
+            const t32: [*]align(1) const i32 = @ptrCast(code.ptr + ((pcOf(code, ip) + 4) & ~@as(u32, 3)));
             sp -= 1;
             const v = i32of(s[sp]);
             // Keys are sorted: binary search.
             var lo: u32 = 0;
-            var hi: u32 = npairs;
-            var off = default;
+            var hi: u32 = @bitCast(t32[1]);
+            var off = t32[0];
             while (lo < hi) {
                 const mid = (lo + hi) / 2;
-                const key = readI32(code, base + 8 + mid * 8);
+                const key = t32[2 + 2 * mid];
                 if (key == v) {
-                    off = readI32(code, base + 12 + mid * 8);
+                    off = t32[3 + 2 * mid];
                     break;
                 } else if (key < v) lo = mid + 1 else hi = mid;
             }
@@ -1812,7 +1824,7 @@ fn interpret(vm: *Vm, t: *Thread, base_depth: usize) Error!void {
             continue :dispatch ip[0];
         },
         // Every byte value has a prong, so dispatch needs no range check.
-        0xca, 0xed...0xfd, 0xff => |op| {
+        0xca, 0xee...0xfd, 0xff => |op| {
             sync(t, fi, pcOf(code, ip), sp);
             return vm.throwFmt(t, "java/lang/VerifyError", "bad opcode 0x{x} in {s}.{s}", .{ op, vm.str(cls.name), vm.str(m.name) });
         },
