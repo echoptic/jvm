@@ -220,7 +220,7 @@ keeps up at 20 ticks per second. The longest GC pause in that session was
   (`java.lang.invoke`) work fully, as on HotSpot.
 - Weak/soft references behave as strong references, and finalizers never run.
 - No bytecode verifier (a class file that itself contains the internal
-  quickened opcodes 0xcb..0xec or 0xfe would be misinterpreted).
+  quickened opcodes 0xcb..0xed or 0xfe would be misinterpreted).
 - Build with an LLVM-enabled Zig (the official builds are): the self-hosted
   backend does not inline, and the same code runs about 10x slower.
 
@@ -247,6 +247,7 @@ the opcodes Java 8 leaves unused (0xcb..0xfd), as HotSpot does:
 | `getstatic`/`putstatic` | address of the static slot (class initialized) | index into the class's static-slot table |
 | `checkcast`/`instanceof` | class + the last class that passed | index into the class's cast table |
 | `ldc` of int/float/string, `new` | no resolution or init checks | (unchanged) |
+| `lookupswitch` | keys and offsets in native byte order | (rewritten in place) |
 
 All calls then meet in one place, which switches on the target's
 **shape**: `normal` pushes a frame, while `native`, `abstract`, empty
@@ -263,11 +264,23 @@ or practice allow:
 - `invokespecial` needs the ACC_SUPER lookup decided only once per call
   site: every Java 8 class file sets the flag, and the result never changes.
 
-Two ideas measured and dropped: removing the reference-tag stores (an
-upper bound, with tags removed and no GC) saves only 3-7%, not worth GC-time
-stack maps; fusing more instruction pairs is limited because pairs are
-spread out (the most frequent pair in GTNH is 1.2% of instructions, other
-than call sequences).
+A `Method` is 56 bytes: what calls and returns read stays in it, and the
+handler and line tables, annotations and the LambdaForm$Hidden flag live in
+a parallel per-class array (`Method.Cold`), at the same total size.
+
+Measured and dropped or found neutral:
+
+- Removing the reference-tag stores (an upper bound, with tags removed and
+  no GC) saves only 3-7%, which is not worth GC-time stack maps.
+- Fusing more instruction pairs is limited because pairs are spread out:
+  apart from call sequences, the most frequent pair in GTNH is 1.2% of
+  instructions.
+- `tableswitch` in native byte order runs no faster (it reads three words).
+  For `lookupswitch` it is 6% faster on a switch-heavy loop.
+- Shrinking `Method` from 104 to 56 bytes was neutral on GTNH startup
+  (301/301 s vs 302 s). It is kept because it costs nothing.
+- Code layout alone moves tight loops by about 5% between builds, so
+  smaller differences on the micro-benchmarks are noise.
 
 Fast benchmark set, wall times in ms (best of several runs; `asm` is ASM 9.4
 reading, tree-transforming and writing 1500 GregTech classes, the work of
