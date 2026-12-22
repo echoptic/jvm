@@ -26,7 +26,7 @@ static mut META: Bump = Bump { top: 0, end: 0 };
 static mut CODE: Bump = Bump { top: 0, end: 0 };
 static mut CODE_BASE: usize = 0;
 
-fn map(addr: usize, len: usize, prot: i32, extra: i32) -> usize {
+pub fn map(addr: usize, len: usize, prot: i32, extra: i32) -> usize {
     let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | extra;
     let p = unsafe { libc::mmap(addr as *mut _, len, prot, flags, -1, 0) };
     if p == libc::MAP_FAILED || (addr != 0 && p as usize != addr) {

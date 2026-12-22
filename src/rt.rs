@@ -115,26 +115,33 @@ fn make_room(bytes: u64) {
     }
 }
 
-extern "C" fn new_(k: K) -> u32 {
+pub extern "C" fn new_(k: K) -> u32 {
     make_room(k.object_bytes as u64);
     new_object(k).z()
 }
-extern "C" fn new_array_(k: K, len: i32) -> u32 {
+pub extern "C" fn new_array_(k: K, len: i32) -> u32 {
     if len >= 0 {
         make_room(array_bytes(k, len));
     }
     new_array(k, len).z()
 }
+/// The class of a `new` instruction, ready for use.
+fn instantiable(k: K, cp: u16) -> R<K> {
+    let k = resolve_class(k, cp)?;
+    if k.flags.0 & 0x600 != 0 {
+        return Err(throw("java/lang/InstantiationError", &k.name.show().to_string()));
+    }
+    init_class(k)?;
+    Ok(k)
+}
+pub fn new_instance(k: K, cp: u16) -> R<Ref> {
+    let k = instantiable(k, cp)?;
+    make_room(k.object_bytes as u64);
+    new_object(k)
+}
 extern "C" fn new_site(mut s: S) -> u32 {
     if s.a == 0 {
-        let r = resolve_class(s.klass, s.cp).and_then(|k| {
-            if k.flags.0 & 0x600 != 0 {
-                return Err(throw("java/lang/InstantiationError", &k.name.show().to_string()));
-            }
-            init_class(k)?;
-            Ok(k)
-        });
-        let Ok(k) = r else { return 0 };
+        let Ok(k) = instantiable(s.klass, s.cp) else { return 0 };
         if k.state != State::Initialized {
             return new_(k);
         }
@@ -142,7 +149,7 @@ extern "C" fn new_site(mut s: S) -> u32 {
     }
     new_(P::from_raw(s.a))
 }
-extern "C" fn multi_new_array(k: K, n: u32, counts: *const i32) -> u32 {
+pub extern "C" fn multi_new_array(k: K, n: u32, counts: *const i32) -> u32 {
     let counts = unsafe { std::slice::from_raw_parts(counts, n as usize) };
     if let Some(c) = counts.iter().find(|&&c| c < 0) {
         throw("java/lang/NegativeArraySizeException", &c.to_string());
@@ -220,7 +227,7 @@ pub fn mirror_cell(k: K) -> R<u32> {
 /// The method an invokespecial of `m` in class `k` calls: for a superclass
 /// method, the nearest one above `k` (ACC_SUPER semantics).
 pub fn special_target(k: K, m: M) -> M {
-    if m.name == vm().n.init || m.flags.is_private() || m.klass == k || k.super_.is_null() || m.klass.is_interface() {
+    if m.name == vm().n.init || m.flags.is_private() || m.klass == k || m.klass == k.super_ || k.super_.is_null() || m.klass.is_interface() {
         return m;
     }
     if is_subclass(k, m.klass) { find_method(k.super_, m.name, m.desc).unwrap_or(m) } else { m }
@@ -277,7 +284,7 @@ extern "C" fn indy(mut s: S) -> u32 {
     s.a
 }
 
-extern "C" fn link_to(kind: u32, recv: Ref, mn: Ref) -> u32 {
+pub extern "C" fn link_to(kind: u32, recv: Ref, mn: Ref) -> u32 {
     if mn.is_null() || (kind != Poly::LinkStatic as u32 && recv.is_null()) {
         npe();
         return 0;
@@ -346,14 +353,16 @@ extern "C" fn throw_(r: Ref) {
 /// Which of the `n` handlers of `m` listed at `list` catches the pending
 /// exception; `n` if none does.
 extern "C" fn find_handler(m: M, list: u32, n: u32) -> u32 {
-    let mut t = cur();
     let list = unsafe { std::slice::from_raw_parts(list as usize as *const u16, n as usize) };
-    for (i, &h) in list.iter().enumerate() {
-        let c = m.handlers[h as usize].catch_type;
-        if c == 0 {
-            return i as u32;
-        }
-        let k = if m.klass.cp.tag(c) == tag::CLASS_R {
+    list.iter().position(|&h| catches(m, m.handlers[h as usize].catch_type)).map_or(n, |i| i as u32)
+}
+/// Does a handler of `m` with catch type `c` take the pending exception?
+pub fn catches(m: M, c: u16) -> bool {
+    let mut t = cur();
+    if c == 0 {
+        return true;
+    }
+    let k = if m.klass.cp.tag(c) == tag::CLASS_R {
             P::from_raw(m.klass.cp.data(c))
         } else {
             // Loading the class can run Java code.
@@ -364,14 +373,10 @@ extern "C" fn find_handler(m: M, list: u32, n: u32) -> u32 {
                     t.exception = e.get();
                     k
                 }
-                Err(_) => continue, // the loading error replaces it
+                Err(_) => return false, // the loading error replaces it
             }
         };
-        if is_assignable(t.exception.klass(), k) {
-            return i as u32;
-        }
-    }
-    n
+    is_assignable(t.exception.klass(), k)
 }
 
 extern "C" fn stack_overflow_() {
@@ -387,25 +392,27 @@ pub fn stack_overflow() -> Throw {
     // The error's construction gets part of the reserve.
     t.in_overflow = true;
     t.stack_limit -= threads::NATIVE_RESERVE / 2;
+    t.slots_end = t.slots_end.wrapping_add(threads::OVERFLOW_SLOTS);
     let e = throw_new("java/lang/StackOverflowError");
     t.stack_limit += threads::NATIVE_RESERVE / 2;
+    t.slots_end = t.slots_end.wrapping_sub(threads::OVERFLOW_SLOTS);
     t.in_overflow = false;
     e
 }
-extern "C" fn abstract_(m: M) {
+pub extern "C" fn abstract_(m: M) {
     if m.flags.is_native() {
         throw("java/lang/UnsatisfiedLinkError", &m.to_string());
     } else {
         throw("java/lang/AbstractMethodError", &m.to_string());
     }
 }
-extern "C" fn verify_error(m: M) {
+pub extern "C" fn verify_error(m: M) {
     throw("java/lang/VerifyError", &m.to_string());
 }
 
 // ------------------------------------------------------------- the rest
 
-extern "C" fn native(m: M, args: *mut u64) -> u64 {
+pub extern "C" fn native(m: M, args: *mut u64) -> u64 {
     if heap::wants_gc(0) {
         heap::collect();
     }
@@ -440,7 +447,7 @@ extern "C" fn monitor_exit(r: Ref) {
     let _ = threads::exit(r);
 }
 /// A synchronized method's exit, possibly with an exception pending.
-extern "C" fn unlock(r: Ref) {
+pub extern "C" fn unlock(r: Ref) {
     let mut t = cur();
     if t.exception.is_null() {
         let _ = threads::exit(r);

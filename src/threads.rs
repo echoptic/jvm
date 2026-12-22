@@ -87,6 +87,27 @@ pub fn set_native_stack(mut t: T, size: usize) {
     let here = stack::frame_pointer();
     t.stack_base = here;
     t.stack_limit = here - (size - NATIVE_RESERVE - 65536);
+    map_slots(t, size / 2);
+}
+
+/// Slots by which the interpreter's stack grows while a StackOverflowError
+/// is made.
+pub const OVERFLOW_SLOTS: usize = 8192;
+
+/// Gives `t` its interpreter stack; memory is only committed as it is used.
+fn map_slots(mut t: T, bytes: usize) {
+    let extra = 8 * (OVERFLOW_SLOTS + crate::interp::SLOT_RESERVE);
+    let len = bytes.max(256 << 10) + extra;
+    let base = crate::arena::map(0, len, libc::PROT_READ | libc::PROT_WRITE, 0);
+    t.slot_map = (base, len);
+    t.slots = base as *mut u64;
+    t.slots_end = (base + len - extra) as *mut u64;
+}
+pub fn free_slots(mut t: T) {
+    if t.slot_map.1 != 0 {
+        unsafe { libc::munmap(t.slot_map.0 as *mut _, t.slot_map.1) };
+        t.slot_map = (0, 0);
+    }
 }
 
 /// Take the VM lock for `t`.

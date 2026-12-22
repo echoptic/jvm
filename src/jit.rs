@@ -1,15 +1,15 @@
-//! The execution engine. There is no interpreter: a method is compiled by
-//! Cranelift when it is first called.
+//! Compiling methods with Cranelift.
 //!
-//! Every method has an `entry` address. It starts as a small stub that
-//! compiles the method, updates `entry` and continues in the new code, so
-//! callers never check whether a method is compiled.
+//! Every method has an `entry` address, which compiled code calls without
+//! knowing whether the method is compiled. It starts as a small stub that
+//! enters the interpreter.
 //!
 //! Compiled methods take and return Java values in the platform's C calling
 //! convention (int, reference: 32 bits). One register always holds the
 //! current `Thread`. After a call, a nonzero `Thread::exception` means the
 //! callee threw.
 use crate::arena;
+use crate::interp::Tier;
 use crate::rt;
 use crate::stack::{Blob, Site};
 use crate::types::*;
@@ -29,8 +29,12 @@ pub struct Jit {
     ctx: Option<Box<(Context, FunctionBuilderContext)>>,
     /// All compiled code, by address.
     pub blobs: Vec<Blob>,
-    thunks: FxHashMap<Vec<u8>, usize>,
-    /// Jumps to `jvm_compile`; near the stubs, which reach it directly.
+    /// Code of loops that were hot while interpreted.
+    loops: FxHashMap<(M, usize), usize>,
+    /// Calls, and calls and iterations, before a method or loop is compiled.
+    pub call_limit: u32,
+    pub loop_limit: u32,
+    /// Jumps to `jvm_interpret`; near the stubs, which reach it directly.
     common_stub: usize,
     pub stats: Stats,
     pub log: bool,
@@ -40,6 +44,7 @@ pub struct Jit {
 #[derive(Default)]
 pub struct Stats {
     pub methods: usize,
+    pub loops: usize,
     pub bytecodes: usize,
     pub code_bytes: usize,
     pub build_ns: u64,
@@ -67,9 +72,9 @@ fn make_isa(opt: &str, regalloc: &str) -> OwnedTargetIsa {
 impl Jit {
     pub fn new() -> Jit {
         let common = arena::alloc_code(16);
-        // mov r11, jvm_compile; jmp r11
+        // mov r11, jvm_interpret; jmp r11
         let mut c = vec![0x49, 0xbb];
-        c.extend_from_slice(&(jvm_compile as *const () as usize as u64).to_le_bytes());
+        c.extend_from_slice(&(jvm_interpret as *const () as usize as u64).to_le_bytes());
         c.extend_from_slice(&[0x41, 0xff, 0xe3]);
         unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), common as *mut u8, c.len()) };
         let env = |k: &str, d: &str| std::env::var(k).unwrap_or(d.into());
@@ -77,7 +82,9 @@ impl Jit {
             isa: make_isa(&env("JVM_OPT", "none"), &env("JVM_RA", "single_pass")),
             ctx: Some(Box::new((Context::new(), FunctionBuilderContext::new()))),
             blobs: vec![],
-            thunks: FxHashMap::default(),
+            loops: FxHashMap::default(),
+            call_limit: 1000,
+            loop_limit: 10000,
             common_stub: common,
             stats: Stats::default(),
             log: std::env::var_os("JVM_LOGJIT").is_some(),
@@ -88,40 +95,76 @@ impl Jit {
 
 // ------------------------------------------------------------- entry code
 
+/// What compiled code returned, wherever its type puts it.
+#[repr(C)]
+pub struct Ret {
+    pub int: u64,
+    pub float: f64,
+}
+
 unsafe extern "C" {
-    /// Calls `thunk(entry, args)` with the thread register set.
-    fn jvm_enter(thunk: usize, entry: usize, args: *const u64, t: *mut Thread) -> u64;
-    fn jvm_compile();
+    /// Calls compiled code: `ints` are 6 integer registers' values,
+    /// `floats` 8 floating point registers' (null: none are needed), and
+    /// `stack` the `n` further arguments.
+    pub fn jvm_call(entry: usize, ints: *const u64, t: *mut Thread, floats: *const u64, stack: *const u64, n: usize) -> Ret;
+    fn jvm_interpret();
 }
 
 #[cfg(target_arch = "x86_64")]
 std::arch::global_asm!(
-    ".globl jvm_enter",
-    "jvm_enter:",
+    ".globl jvm_call",
+    "jvm_call:",
     "push rbp",
     "mov rbp, rsp",
     "push r15",
     "push rbx",
-    "mov r15, rcx",
+    "mov r15, rdx",
     "mov rax, rdi",
-    "mov rdi, rsi",
-    "mov rsi, rdx",
+    "mov r10, rsi",
+    "test rcx, rcx",
+    "jz 3f",
+    "movsd xmm0, [rcx]",
+    "movsd xmm1, [rcx+8]",
+    "movsd xmm2, [rcx+16]",
+    "movsd xmm3, [rcx+24]",
+    "movsd xmm4, [rcx+32]",
+    "movsd xmm5, [rcx+40]",
+    "movsd xmm6, [rcx+48]",
+    "movsd xmm7, [rcx+56]",
+    "test r9, r9",
+    "jz 3f",
+    "mov r11, r9",
+    "and r11, 1",
+    "shl r11, 3",
+    "sub rsp, r11",
+    "2:",
+    "push qword ptr [r8+8*r9-8]",
+    "dec r9",
+    "jnz 2b",
+    "3:",
+    "mov rdi, [r10]",
+    "mov rsi, [r10+8]",
+    "mov rdx, [r10+16]",
+    "mov rcx, [r10+24]",
+    "mov r8, [r10+32]",
+    "mov r9, [r10+40]",
     "call rax",
+    "lea rsp, [rbp-16]",
     "pop rbx",
     "pop r15",
     "pop rbp",
     "ret",
     // A method's stub put its Method in eax; the arguments are in place.
-    ".globl jvm_compile",
-    "jvm_compile:",
+    ".globl jvm_interpret",
+    "jvm_interpret:",
     "push rbp",
     "mov rbp, rsp",
-    "push rdi",
-    "push rsi",
-    "push rdx",
-    "push rcx",
-    "push r8",
     "push r9",
+    "push r8",
+    "push rcx",
+    "push rdx",
+    "push rsi",
+    "push rdi",
     "sub rsp, 64",
     "movsd [rsp], xmm0",
     "movsd [rsp+8], xmm1",
@@ -132,25 +175,14 @@ std::arch::global_asm!(
     "movsd [rsp+48], xmm6",
     "movsd [rsp+56], xmm7",
     "mov edi, eax",
-    "call {compile}",
-    "movsd xmm0, [rsp]",
-    "movsd xmm1, [rsp+8]",
-    "movsd xmm2, [rsp+16]",
-    "movsd xmm3, [rsp+24]",
-    "movsd xmm4, [rsp+32]",
-    "movsd xmm5, [rsp+40]",
-    "movsd xmm6, [rsp+48]",
-    "movsd xmm7, [rsp+56]",
-    "add rsp, 64",
-    "pop r9",
-    "pop r8",
-    "pop rcx",
-    "pop rdx",
-    "pop rsi",
-    "pop rdi",
+    "mov rsi, rsp",
+    "lea rdx, [rbp+16]",
+    "call {interpret}",
+    "movq xmm0, rax",
+    "mov rsp, rbp",
     "pop rbp",
-    "jmp rax",
-    compile = sym compile_entry,
+    "ret",
+    interpret = sym crate::interp::from_compiled,
 );
 
 /// Gives each new method a stub: `mov eax, method; jmp common_stub`.
@@ -169,28 +201,6 @@ pub fn make_stubs(ms: &mut [Method]) {
         }
         m.entry = a;
     }
-}
-
-extern "C" fn compile_entry(m: M) -> usize {
-    if !m.compiled {
-        compile(m);
-    }
-    m.entry
-}
-
-/// Runs `m` with raw argument slots.
-pub fn call_java(mut m: M, args: &[u64]) -> R<u64> {
-    let t = cur();
-    let here = &t as *const _ as usize;
-    if here < t.stack_limit {
-        return Err(rt::stack_overflow());
-    }
-    debug_assert!(t.exception.is_null(), "calling {} with an exception pending", *m);
-    if m.thunk == 0 {
-        m.thunk = thunk_for(m);
-    }
-    let r = unsafe { jvm_enter(m.thunk, m.entry, args.as_ptr(), t.ptr()) };
-    if t.exception.is_null() { Ok(r) } else { Err(Throw) }
 }
 
 // ------------------------------------------------------------- types
@@ -346,10 +356,28 @@ pub fn compile(mut m: M) {
     } else if m.native.is_some() || m.flags.is_native() {
         generate(sig, Some(m), |b| native_body(b, m, &args))
     } else {
-        generate(sig, Some(m), |b| crate::translate::translate(b, m, &args))
+        generate(sig, Some(m), |b| crate::translate::translate(b, m, &args, None))
     };
     m.entry = at;
-    m.compiled = true;
+    if matches!(m.tier, Tier::New | Tier::Interpreted) {
+        m.tier = Tier::Compiled;
+    }
+}
+
+/// Code that takes over an interpreted frame of `m`, given its address, at
+/// the loop at `pc`. It returns what the method does.
+pub fn compile_loop(m: M, pc: usize) -> usize {
+    if let Some(&a) = vm().jit.loops.get(&(m, pc)) {
+        return a;
+    }
+    let from = (pc, crate::flow::state_at(m, pc));
+    let mut sig = java_sig(&[], m.ret);
+    sig.params.push(AbiParam::new(ty::I64));
+    vm().jit.stats.bytecodes += m.code.len();
+    vm().jit.stats.loops += 1;
+    let at = generate(sig, Some(m), |b| crate::translate::translate(b, m, &[], Some(from)));
+    vm().jit.loops.insert((m, pc), at);
+    at
 }
 
 /// Calls runtime helper `h` through the thread's helper table.
@@ -498,38 +526,3 @@ pub fn finalize(b: FunctionBuilder) {
     b.finalize(vm().jit.isa.frontend_config());
 }
 
-/// The code that loads raw argument slots and calls a method of `m`'s
-/// signature, shared by all methods with the same types.
-fn thunk_for(m: M) -> usize {
-    let args = arg_types(m);
-    let mut key: Vec<u8> = args.iter().map(|a| a.ir().index() as u8).collect();
-    key.push(if m.ret == Kind::Void { 0 } else { Ty::of(m.ret) as u8 + 1 });
-    if let Some(&t) = vm().jit.thunks.get(&key) {
-        return t;
-    }
-    let mut sig = ir::Signature::new(CallConv::SystemV);
-    sig.params.extend([AbiParam::new(ty::I64); 2]);
-    sig.returns.push(AbiParam::new(ty::I64));
-    let at = generate(sig, None, |mut b| {
-        let (_, p) = start(&mut b);
-        let vals: Vec<_> = args.iter().enumerate().map(|(i, a)| b.ins().load(a.ir(), MEM, p[1], 8 * i as i32)).collect();
-        let sig = b.import_signature(java_sig(&args, m.ret));
-        let c = b.ins().call_indirect(sig, p[0], &vals);
-        let r = b.inst_results(c).first().copied();
-        let v = match (m.ret, r) {
-            (Kind::Void, _) | (_, None) => b.ins().iconst(ty::I64, 0),
-            (Kind::Long, Some(r)) => r,
-            (Kind::Double, Some(r)) => b.ins().bitcast(ty::I64, MemFlagsData::new(), r),
-            (Kind::Float, Some(r)) => {
-                let x = b.ins().bitcast(ty::I32, MemFlagsData::new(), r);
-                b.ins().uextend(ty::I64, x)
-            }
-            (_, Some(r)) => b.ins().uextend(ty::I64, r),
-        };
-        b.ins().return_(&[v]);
-        b.seal_all_blocks();
-        finalize(b);
-    });
-    vm().jit.thunks.insert(key, at);
-    at
-}

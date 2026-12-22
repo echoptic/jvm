@@ -2,8 +2,10 @@
 mod arena;
 mod classfile;
 mod classpath;
+mod flow;
 mod heap;
 mod indy;
+mod interp;
 mod invoke;
 mod jit;
 mod launch;
@@ -37,6 +39,9 @@ Options:
   -Xms<size>              old generation size of the first full GC (default 8m)
   -Xmn<size>              maximum young generation size
   -Xss<size>              stack size of new threads
+  -Xint                   only interpret
+  -Xcomp                  compile every method when it is first called
+  -XX:CompileThreshold=<n>  calls after which a method is compiled
   -verbose:gc             report every collection and a final memory summary
   -verbose:class          report every loaded class
   -verbose:jit            report compilation at exit

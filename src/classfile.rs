@@ -35,8 +35,8 @@ pub mod tag {
 
 #[derive(Clone, Copy)]
 pub struct ConstantPool {
-    tags: *mut u8,
-    data: *mut u32,
+    pub tags: *mut u8,
+    pub data: *mut u32,
     pub len: u16,
 }
 

@@ -91,17 +91,21 @@ pub fn instr_len(code: &[u8], pc: usize) -> usize {
         _ => 1,
     }
 }
-fn u16_at(c: &[u8], i: usize) -> u16 {
+pub fn u16_at(c: &[u8], i: usize) -> u16 {
     u16::from_be_bytes([c[i], c[i + 1]])
 }
-fn i16_at(c: &[u8], i: usize) -> i32 {
+pub fn i16_at(c: &[u8], i: usize) -> i32 {
     u16_at(c, i) as i16 as i32
 }
-fn i32_at(c: &[u8], i: usize) -> i32 {
+pub fn i32_at(c: &[u8], i: usize) -> i32 {
     i32::from_be_bytes([c[i], c[i + 1], c[i + 2], c[i + 3]])
 }
 
-pub fn translate(b: FunctionBuilder, m: M, args: &[Ty]) {
+/// Where compiled code takes over from an interpreted frame: a bytecode
+/// index and the types of the frame's slots there.
+pub type Takeover = (usize, crate::flow::State);
+
+pub fn translate(b: FunctionBuilder, m: M, args: &[Ty], from: Option<Takeover>) {
     let code: &'static [u8] = &m.get().code;
     let mut tr = Tr {
         b,
@@ -126,7 +130,7 @@ pub fn translate(b: FunctionBuilder, m: M, args: &[Ty]) {
         exit: None,
         lock: None,
     };
-    tr.run(args);
+    tr.run(args, from);
     tr.b.seal_all_blocks();
     finalize(tr.b);
 }
@@ -134,7 +138,7 @@ pub fn translate(b: FunctionBuilder, m: M, args: &[Ty]) {
 const NO_ARGS: [BlockArg; 0] = [];
 
 impl Tr<'_> {
-    fn run(&mut self, args: &[Ty]) {
+    fn run(&mut self, args: &[Ty], from: Option<Takeover>) {
         let code = self.code;
         // Block leaders.
         let (mut this_written, mut has_calls) = (false, self.m.flags.is_synchronized());
@@ -183,6 +187,10 @@ impl Tr<'_> {
         self.b.set_srcloc(loc(0));
         self.t = self.b.ins().get_pinned_reg(ty::I64);
         let params = self.b.block_params(entry).to_vec();
+        if let Some((_, state)) = &from {
+            // The only parameter is the frame's address.
+            self.take_over(params[0], &state.0, this_written);
+        }
         let mut index = 0;
         for (i, (&v, &a)) in params.iter().zip(args).enumerate() {
             if a == Ty::L {
@@ -206,7 +214,8 @@ impl Tr<'_> {
             zero_return(&mut self.b, self.m.ret);
             self.b.switch_to_block(ok);
         }
-        if self.m.flags.is_synchronized() {
+        // The interpreter unlocks what it has locked.
+        if self.m.flags.is_synchronized() && from.is_none() {
             let obj = if self.m.is_static() {
                 match rt::mirror_cell(self.k) {
                     Ok(cell) => {
@@ -231,7 +240,7 @@ impl Tr<'_> {
             self.b.switch_to_block(ok);
             self.lock = Some(v);
         }
-        self.goto(0);
+        self.goto(from.map_or(0, |f| f.0));
 
         loop {
             if let Some((ctx, pc)) = self.work.pop_first() {
@@ -254,6 +263,32 @@ impl Tr<'_> {
                 self.helper(H::Unlock, &[v]);
             }
             zero_return(&mut self.b, self.m.ret);
+        }
+    }
+
+    /// Loads the slots at `frame` into variables.
+    fn take_over(&mut self, frame: Value, state: &[u8], this_written: bool) {
+        let locals = self.m.max_locals as usize;
+        for (i, &c) in state.iter().enumerate() {
+            let t = match c {
+                crate::flow::INT => Ty::I,
+                crate::flow::LONG => Ty::J,
+                crate::flow::FLOAT => Ty::F,
+                crate::flow::DOUBLE => Ty::D,
+                crate::flow::REF => Ty::L,
+                _ => continue,
+            };
+            let v = self.b.ins().load(t.ir(), MEM, frame, 8 * i as i32);
+            if t == Ty::L {
+                self.b.declare_value_needs_stack_map(v);
+            }
+            if i >= locals {
+                self.stack.push((v, t));
+            } else if i == 0 && !self.m.is_static() && !this_written {
+                self.this = Some(v);
+            } else {
+                self.set_local(i as u16, t, v);
+            }
         }
     }
 
@@ -930,8 +965,7 @@ impl Tr<'_> {
     /// the captured values, laid out from the call site's descriptor.
     fn invoke_dynamic(&mut self, cp: u16, pc: usize) {
         let k = self.k;
-        let nat = crate::indy::name_and_type(k, cp);
-        let kinds: Vec<Kind> = param_kinds(nat.1.get()).collect();
+        let kinds = crate::indy::captures(k, cp);
         let (offsets, size) = crate::indy::layout(&kinds);
         let at = self.stack.len() - kinds.len();
         let s = site(k, cp, 0);

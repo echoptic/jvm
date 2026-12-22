@@ -6,6 +6,7 @@
 //! Everything here is free functions rather than methods taking `&mut
 //! Vm`, because almost any of them can end up running Java code, which
 //! reaches the same state again.
+use crate::interp::{DISPATCHES, Dispatch, NO_DISPATCH, Passing, Tier};
 use crate::arena::{self, MetaBox};
 use crate::classfile::{self, BootstrapMethod, ClassFile, ConstantPool, Extra, FieldInfo, Handler, MethodInfo, Nesting, ParseError, tag};
 use crate::classpath::ClassPath;
@@ -170,6 +171,7 @@ pub trait Slot {
     fn v(self) -> u64;
 }
 impl Slot for Ref {
+    #[inline(always)]
     fn v(self) -> u64 {
         self.0 as u64
     }
@@ -177,6 +179,11 @@ impl Slot for Ref {
 impl Slot for i32 {
     fn v(self) -> u64 {
         self as u32 as u64
+    }
+}
+impl Slot for u64 {
+    fn v(self) -> u64 {
+        self
     }
 }
 impl Slot for i64 {
@@ -220,8 +227,10 @@ pub const NO_VTABLE: u16 = u16::MAX;
 pub struct Method {
     /// Compiled code, or a stub that compiles the method first.
     pub entry: usize,
-    /// How `call_java` enters it: see `jit::thunk_for`.
-    pub thunk: usize,
+    /// How its arguments are passed; null until it is called.
+    pub passing: P<Passing>,
+    /// Calls and loop iterations so far, while they count.
+    pub heat: u32,
     pub native: Option<NativeFn>,
     pub name: Str,
     pub desc: Str,
@@ -231,10 +240,14 @@ pub struct Method {
     pub ret: Kind,
     /// Argument count, `this` included.
     pub argc: u8,
+    /// Slots of the arguments and the return value in interpreted frames,
+    /// where long and double take two.
+    pub arg_slots: u16,
+    pub ret_slots: u8,
+    pub tier: Tier,
     pub poly: Poly,
     /// @LambdaForm$Hidden: left out of stack traces and caller lookups.
     pub hidden: bool,
-    pub compiled: bool,
     pub max_stack: u16,
     pub max_locals: u16,
     pub code: MetaBox<[u8]>,
@@ -287,6 +300,13 @@ pub struct Thread {
     /// The innermost Java frame while the thread is off the VM lock:
     /// (frame pointer, return address into compiled code).
     pub anchor: (usize, usize),
+    /// The innermost interpreted frame.
+    pub frames: *const crate::interp::Frame,
+    /// The stack of the interpreter's slots: its free part, where frames
+    /// have to end, and the mapping.
+    pub slots: *mut u64,
+    pub slots_end: *mut u64,
+    pub slot_map: (usize, usize),
     pub handles: Vec<Ref>,
     pub wake: AtomicU32,
     pub interrupted: bool,
@@ -335,6 +355,11 @@ pub struct Vm {
     pub cells: Cells,
     pub intern_map: FxHashMap<Str, P<Ref>>,
     pub dispatch_cache: FxHashMap<(K, M), M>,
+    /// The interpreter's direct-mapped front of `dispatch_cache`.
+    pub dispatches: Box<[Dispatch; DISPATCHES]>,
+    /// Which slots of an interpreted frame are references, by method and
+    /// bytecode index.
+    pub slot_maps: FxHashMap<(M, u16), Box<[u32]>>,
     pub lambda_counter: u32,
     pub anon_counter: u32,
     pub jli: crate::invoke::Jli,
@@ -453,6 +478,8 @@ pub fn create(o: &Options) {
         cells: Cells::default(),
         intern_map: FxHashMap::default(),
         dispatch_cache: FxHashMap::default(),
+        dispatches: Box::new([NO_DISPATCH; DISPATCHES]),
+        slot_maps: FxHashMap::default(),
         lambda_counter: 0,
         anon_counter: 0,
         jli: Default::default(),
@@ -503,6 +530,10 @@ pub fn new_thread() -> T {
         stack_base: 0,
         java_thread: Ref::NULL,
         anchor: (0, 0),
+        frames: std::ptr::null(),
+        slots: std::ptr::null_mut(),
+        slots_end: std::ptr::null_mut(),
+        slot_map: (0, 0),
         handles: vec![],
         wake: AtomicU32::new(0),
         interrupted: false,
@@ -520,6 +551,7 @@ pub fn new_thread() -> T {
 }
 pub fn free_thread(mut t: T) {
     t.handles = vec![];
+    threads::free_slots(t);
     vm().free_threads.push(t);
 }
 
@@ -967,7 +999,8 @@ pub fn argc(desc: &[u8], is_static: bool) -> usize {
 pub fn blank_method(name: Str, desc: Str, flags: Flags) -> Method {
     Method {
         entry: 0,
-        thunk: 0,
+        passing: P::NULL,
+        heat: 0,
         native: None,
         name,
         desc,
@@ -976,9 +1009,15 @@ pub fn blank_method(name: Str, desc: Str, flags: Flags) -> Method {
         vtable_index: NO_VTABLE,
         ret: ret_kind(desc.get()),
         argc: argc(desc.get(), flags.is_static()) as u8,
+        arg_slots: (crate::flow::slots(desc.get()) + !flags.is_static() as usize) as u16,
+        ret_slots: match ret_kind(desc.get()) {
+            Kind::Void => 0,
+            Kind::Long | Kind::Double => 2,
+            _ => 1,
+        },
+        tier: Tier::New,
         poly: Poly::None,
         hidden: false,
-        compiled: false,
         max_stack: 0,
         max_locals: 0,
         code: arena::copy(&[]),
@@ -1647,7 +1686,7 @@ pub fn visit_roots(f: &mut dyn FnMut(*mut u32)) {
 /// Call a method; `args` holds one raw slot per argument, `this` first.
 pub fn call(m: M, args: &[u64]) -> R<u64> {
     debug_assert_eq!(args.len(), m.argc as usize, "{}", *m);
-    crate::jit::call_java(m, args)
+    crate::interp::call_java(m, args)
 }
 
 /// Call the method `recv`'s class has for `name` and `desc`.

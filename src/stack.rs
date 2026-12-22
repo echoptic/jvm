@@ -5,7 +5,11 @@
 //! into compiled code was called by a compiled method; that call site's
 //! record says which method and bytecode it is, and where in the caller's
 //! frame its live references are.
+//!
+//! The interpreter links its own frames. They too live on the native stack,
+//! so comparing addresses tells how the two kinds interleave.
 use crate::arena::is_code;
+use crate::interp::{self, Holds};
 use crate::vm::{M, T, cur, vm};
 
 /// One call instruction in compiled code.
@@ -32,15 +36,9 @@ pub struct Blob {
     pub slots: Box<[u32]>,
 }
 
-pub struct Frame {
-    pub blob: &'static Blob,
-    pub site: &'static Site,
-    pub fp: usize,
-}
-impl Frame {
-    pub fn method(&self) -> M {
-        self.blob.method.unwrap()
-    }
+pub enum Frame {
+    Compiled { blob: &'static Blob, site: &'static Site, fp: usize },
+    Interpreted(&'static interp::Frame),
 }
 
 fn find_blob(a: usize) -> Option<&'static Blob> {
@@ -88,32 +86,49 @@ pub fn innermost(base: usize) -> (usize, usize) {
 /// false. `t` is the current thread or off the VM lock.
 pub fn walk(t: T, mut f: impl FnMut(&Frame) -> bool) {
     let (mut fp, mut ret) = if t == cur() { innermost(t.stack_base) } else { t.anchor };
+    let mut next = t.frames;
+    // The interpreted frames below address `limit`.
+    let mut interpreted = |limit: usize, f: &mut dyn FnMut(&Frame) -> bool| {
+        while !next.is_null() && (next as usize) < limit {
+            let fr = unsafe { &*next };
+            if !f(&Frame::Interpreted(fr)) {
+                return false;
+            }
+            next = fr.prev;
+        }
+        true
+    };
     while fp != 0 {
         if is_code(ret) {
             if let Some(blob) = find_blob(ret) {
                 if blob.method.is_some() {
                     let off = (ret - blob.start) as u32;
                     let i = blob.sites.binary_search_by_key(&off, |s| s.ret).unwrap_or_else(|_| panic!("no call site at {ret:#x}"));
-                    if !f(&Frame { blob, site: &blob.sites[i], fp }) {
+                    if !interpreted(fp, &mut f) || !f(&Frame::Compiled { blob, site: &blob.sites[i], fp }) {
                         return;
                     }
                 }
             }
         }
         if fp >= t.stack_base {
-            return;
+            break;
         }
         (fp, ret) = unsafe { (word(fp), word(fp + 8)) };
     }
+    interpreted(usize::MAX, &mut f);
 }
 
 /// Every live reference in the frames of `t`.
 pub fn visit(t: T, f: &mut dyn FnMut(*mut u32)) {
     walk(t, |fr| {
-        let sp = fr.fp - fr.blob.frame as usize;
-        let s = fr.site;
-        for &off in &fr.blob.slots[s.first as usize..(s.first + s.count) as usize] {
-            f((sp + off as usize) as *mut u32);
+        match fr {
+            Frame::Interpreted(i) => i.visit(f),
+            Frame::Compiled { blob, site, fp } => {
+                let sp = fp - blob.frame as usize;
+                for &off in &blob.slots[site.first as usize..(site.first + site.count) as usize] {
+                    f((sp + off as usize) as *mut u32);
+                }
+            }
         }
         true
     });
@@ -121,9 +136,9 @@ pub fn visit(t: T, f: &mut dyn FnMut(*mut u32)) {
 
 /// (method, bytecode index) of every Java frame, hidden ones included.
 pub fn trace(t: T, mut f: impl FnMut(M, u32) -> bool) {
-    walk(t, |fr| {
-        let pc = if fr.site.pc == PC_IN_THREAD { t.throw_pc } else { fr.site.pc };
-        f(fr.method(), pc)
+    walk(t, |fr| match fr {
+        Frame::Interpreted(i) => i.holds == Holds::Nothing || f(i.m, i.pc()),
+        Frame::Compiled { blob, site, .. } => f(blob.method.unwrap(), if site.pc == PC_IN_THREAD { t.throw_pc } else { site.pc }),
     });
 }
 

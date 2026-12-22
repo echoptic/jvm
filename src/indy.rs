@@ -14,8 +14,15 @@ use crate::vm::*;
 
 const NEW_INVOKE_SPECIAL: u32 = 8;
 
-/// Name and descriptor of the call site at `cp`.
-pub fn name_and_type(k: K, cp: u16) -> (Str, Str) {
+/// The types of the values that the call site at `cp` captures.
+pub fn captures(k: K, cp: u16) -> Vec<Kind> {
+    if k.cp.tag(cp) == tag::INDY_R {
+        return K::from_raw(k.cp.data(cp)).fields.iter().map(|f| f.kind).collect();
+    }
+    param_kinds(name_and_type(k, cp).1.get()).collect()
+}
+/// Name and descriptor of the call site at `cp`, before it is linked.
+fn name_and_type(k: K, cp: u16) -> (Str, Str) {
     let nat = k.cp.lo16(cp);
     (k.cp.utf8(k.cp.hi16(nat)), k.cp.utf8(k.cp.lo16(nat)))
 }

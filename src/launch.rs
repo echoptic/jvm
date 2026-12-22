@@ -14,6 +14,8 @@ pub struct Config {
     pub verify_gc: bool,
     pub verbose_class: bool,
     pub verbose_jit: bool,
+    /// See `Jit::call_limit` and `loop_limit`.
+    pub thresholds: Option<(u32, u32)>,
     pub props: Vec<(String, String)>,
 }
 impl Default for Config {
@@ -27,6 +29,7 @@ impl Default for Config {
             verify_gc: false,
             verbose_class: false,
             verbose_jit: false,
+            thresholds: None,
             props: vec![],
         }
     }
@@ -58,6 +61,9 @@ impl Config {
             self.vm.nursery = Some(size(s).ok_or_else(bad)?);
         } else if let Some(s) = opt.strip_prefix("-Xbootclasspath:") {
             self.rt = Some(s.into());
+        } else if let Some(s) = opt.strip_prefix("-XX:CompileThreshold=") {
+            let n: u32 = s.parse().map_err(|_| bad())?;
+            self.thresholds = Some((n, n.saturating_mul(10)));
         } else if let Some(kv) = opt.strip_prefix("-D") {
             let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
             match k {
@@ -73,6 +79,8 @@ impl Config {
                 "-verbose:gc" => self.verbose_gc = true,
                 "-verbose:class" => self.verbose_class = true,
                 "-verbose:jit" => self.verbose_jit = true,
+                "-Xint" => self.thresholds = Some((u32::MAX, u32::MAX)),
+                "-Xcomp" => self.thresholds = Some((0, 0)),
                 _ => return Err(format!("unknown option {opt}")),
             }
         }
@@ -106,6 +114,9 @@ pub fn run(cfg: Config, main_class: &str, args: &[String], stack: usize) -> i32 
     v.heap.verify = cfg.verify_gc;
     v.verbose_class = cfg.verbose_class;
     v.jit.verbose = cfg.verbose_jit;
+    if let Some(t) = cfg.thresholds {
+        (v.jit.call_limit, v.jit.loop_limit) = t;
+    }
     v.main_class_path = cfg.class_path;
     v.user_props = cfg.props;
     v.start_ms = crate::sys::now_ms();
