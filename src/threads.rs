@@ -79,11 +79,13 @@ mod status {
 /// code, the compiler, and building the StackOverflowError.
 pub const NATIVE_RESERVE: usize = 768 << 10;
 
-/// Call at the top of the OS thread that runs `t`, with its stack's size.
-#[inline(never)]
+/// Call directly from the outermost VM function of the OS thread that runs
+/// `t`, with its stack's size: walks of the stack end at that function's
+/// frame, as nothing guarantees that those above keep frame pointers.
+#[inline(always)]
 pub fn set_native_stack(mut t: T, size: usize) {
-    let here = &size as *const usize as usize;
-    t.stack_base = here + 4096;
+    let here = stack::frame_pointer();
+    t.stack_base = here;
     t.stack_limit = here - (size - NATIVE_RESERVE - 65536);
 }
 

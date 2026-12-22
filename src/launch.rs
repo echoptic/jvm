@@ -99,6 +99,7 @@ pub fn run(cfg: Config, main_class: &str, args: &[String], stack: usize) -> i32 
     });
     let rt = boot_class_path(&rt);
     create(&Options { thread_stack: stack, ..cfg.vm });
+    threads::set_native_stack(cur(), stack);
     let v = vm();
     v.thread_stack = cfg.vm.thread_stack;
     v.heap.verbose = cfg.verbose_gc;

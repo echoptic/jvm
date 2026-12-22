@@ -487,7 +487,6 @@ pub fn create(o: &Options) {
     let t = new_thread();
     vm().main_thread = t;
     vm().threads.push(t);
-    threads::set_native_stack(t, o.thread_stack);
     threads::acquire(t);
 }
 

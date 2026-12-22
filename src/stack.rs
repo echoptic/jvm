@@ -52,7 +52,7 @@ fn find_blob(a: usize) -> Option<&'static Blob> {
 
 /// The frame pointer of the calling function.
 #[inline(always)]
-fn frame_pointer() -> usize {
+pub fn frame_pointer() -> usize {
     let fp: usize;
     #[cfg(target_arch = "x86_64")]
     unsafe {
