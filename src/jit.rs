@@ -106,7 +106,7 @@ unsafe extern "C" {
     /// Calls compiled code: `ints` are 6 integer registers' values,
     /// `floats` 8 floating point registers' (null: none are needed), and
     /// `stack` the `n` further arguments.
-    pub fn jvm_call(entry: usize, ints: *const u64, t: *mut Thread, floats: *const u64, stack: *const u64, n: usize) -> Ret;
+    pub fn jvm_call(entry: usize, ints: *const u64, t: usize, floats: *const u64, stack: *const u64, n: usize) -> Ret;
     fn jvm_interpret();
 }
 

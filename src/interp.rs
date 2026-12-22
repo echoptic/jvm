@@ -166,7 +166,7 @@ unsafe fn call_compiled(t: T, m: M, args: *mut u64) -> u64 {
     unsafe {
         pack(m, args);
         if s.simple {
-            return raw(jit::jvm_call(m.entry, args, t.ptr(), ptr::null(), ptr::null(), 0), m.ret);
+            return raw(jit::jvm_call(m.entry, args, t.0 as usize, ptr::null(), ptr::null(), 0), m.ret);
         }
         let (mut ints, mut floats, mut stack) = ([0u64; 6], [0u64; 8], [0u64; 256]);
         let (mut ni, mut nf, mut ns) = (0, 0, 0);
@@ -181,7 +181,7 @@ unsafe fn call_compiled(t: T, m: M, args: *mut u64) -> u64 {
                 ns += 1;
             }
         }
-        raw(jit::jvm_call(m.entry, ints.as_ptr(), t.ptr(), floats.as_ptr(), stack.as_ptr(), ns), m.ret)
+        raw(jit::jvm_call(m.entry, ints.as_ptr(), t.0 as usize, floats.as_ptr(), stack.as_ptr(), ns), m.ret)
     }
 }
 
@@ -426,7 +426,7 @@ unsafe fn replace(t: T, m: M, fr: *mut Frame, pc: usize) -> u64 {
     unsafe {
         (*fr).holds = Holds::Nothing;
         let regs = [(*fr).base as u64, 0, 0, 0, 0, 0];
-        raw(jit::jvm_call(code, regs.as_ptr(), t.ptr(), ptr::null(), ptr::null(), 0), m.ret)
+        raw(jit::jvm_call(code, regs.as_ptr(), t.0 as usize, ptr::null(), ptr::null(), 0), m.ret)
     }
 }
 

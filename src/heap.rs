@@ -244,11 +244,6 @@ fn alloc_slow(bytes: u32) -> Option<Ref> {
     Some(Ref(start))
 }
 
-pub fn object_bytes(r: Ref) -> u32 {
-    let hd = unsafe { *r.header() };
-    size_of_object(r.0, hd)
-}
-
 #[inline(always)]
 fn size_of_object(a: u32, hd: u32) -> u32 {
     let k: P<Klass> = P::from_raw(hd & KLASS_MASK);

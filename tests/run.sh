@@ -1,33 +1,43 @@
 #!/bin/sh
 # Usage: tests/run.sh [Class...]   (default: every tests/*.java except Bench)
-# Compiles each test for Java 8 and diffs jvm8's output against
+# Compiles the tests for Java 8 and diffs the VM's output against
 # tests/expected/<Class>.txt if present (Java 8 specific output), otherwise
-# against a reference JVM on PATH.
-# JAVA8=<jre>/bin/java runs the tests through that OpenJDK 8 launcher with
-# zig-out/lib/libjvm.so (-XXaltjvm) instead of the jvm8 executable.
-cd "$(dirname "$0")"
-JVM=${JVM:-../zig-out/bin/jvm8}
+# against a reference JVM on PATH. Each test runs four times: normally,
+# only interpreted, compiled from the first call, and compiled after a few
+# calls, which mixes both kinds of frames the most.
+# JVM=<path> tests another executable, MODES=... other options.
+cd "$(dirname "$0")" || exit 1
+JVM=${JVM:-../target/release/jvm8}
+MODES=${MODES:-"-Xmx32m -Xint -Xcomp -XX:CompileThreshold=3"}
 mkdir -p out
 classes=${*:-$(ls *.java | sed 's/\.java$//' | grep -v '^Bench$')}
-fail=0
-for cls in $classes; do
-    javac --release 8 -Xlint:-options -nowarn -d out "$cls.java" 2>&1 | grep -v "Picked up"
-    if [ -f "expected/$cls.txt" ]; then
-        cp "expected/$cls.txt" "out/$cls.expected"
+for cls in $classes; do sources="$sources $cls.java"; done
+javac --release 8 -Xlint:-options -nowarn -d out $sources 2>&1 | grep -v "Picked up"
+
+expect() {
+    if [ -f "expected/$1.txt" ]; then
+        cp "expected/$1.txt" "out/$1.expected"
     else
         env -u JAVA_TOOL_OPTIONS -u _JAVA_OPTIONS java -Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 \
-            -Dstderr.encoding=UTF-8 -cp out "$cls" > "out/$cls.expected" 2>&1
+            -Dstderr.encoding=UTF-8 -cp out "$1" > "out/$1.expected" 2>&1
     fi
-    if [ -n "$JAVA8" ]; then
-        env -u JAVA_TOOL_OPTIONS -u _JAVA_OPTIONS "$JAVA8" -XXaltjvm="$(cd ../zig-out/lib && pwd)" \
-            -Xmx32m -cp out "$cls" > "out/$cls.actual" 2>&1
+}
+check() {
+    out="out/$1$2"
+    timeout 120 "$JVM" -rt ../jre/lib/rt.jar -Xmx32m "$2" -cp out "$1" > "$out.actual" 2>&1
+    if diff "out/$1.expected" "$out.actual" > "$out.diff"; then
+        echo "PASS $1 $2"
     else
-        "$JVM" -rt ../jre/lib/rt.jar -Xmx32m -cp out "$cls" > "out/$cls.actual" 2>&1
+        echo "FAIL $1 $2"
+        cat "$out.diff"
+        touch out/failed
     fi
-    if diff "out/$cls.expected" "out/$cls.actual" > "out/$cls.diff"; then
-        echo "PASS $cls"
-    else
-        echo "FAIL $cls"; cat "out/$cls.diff"; fail=1
-    fi
+}
+rm -f out/failed
+for cls in $classes; do expect "$cls" & done
+wait
+for mode in $MODES; do
+    for cls in $classes; do check "$cls" "$mode" & done
+    wait
 done
-exit $fail
+[ ! -e out/failed ]

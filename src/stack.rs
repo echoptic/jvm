@@ -141,22 +141,3 @@ pub fn trace(t: T, mut f: impl FnMut(M, u32) -> bool) {
         Frame::Compiled { blob, site, .. } => f(blob.method.unwrap(), if site.pc == PC_IN_THREAD { t.throw_pc } else { site.pc }),
     });
 }
-
-/// The `n`th caller, skipping hidden frames (0: the innermost frame, which
-/// is the running native method itself).
-pub fn caller(n: usize) -> Option<M> {
-    let mut left = n;
-    let mut found = None;
-    trace(cur(), |m, _| {
-        if m.hidden {
-            return true;
-        }
-        if left == 0 {
-            found = Some(m);
-            return false;
-        }
-        left -= 1;
-        true
-    });
-    found
-}

@@ -84,12 +84,6 @@ impl ConstantPool {
         let nat = self.lo16(i);
         MemberRef { class_index: self.hi16(i), name: self.utf8(self.hi16(nat)), desc: self.utf8(self.lo16(nat)) }
     }
-    pub fn copy(&self) -> ConstantPool {
-        let n = self.len as usize;
-        unsafe {
-            ConstantPool::new(std::slice::from_raw_parts(self.tags, n).to_vec(), std::slice::from_raw_parts(self.data, n).to_vec())
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -170,7 +164,6 @@ impl Default for Nesting {
 }
 
 pub struct ClassFile {
-    pub major: u16,
     pub cp: ConstantPool,
     pub flags: Flags,
     pub this_class: u16,
@@ -435,7 +428,6 @@ pub fn parse(strings: &mut StringPool, bytes: &[u8]) -> Res<ClassFile> {
         }
     }
     Ok(ClassFile {
-        major,
         cp: ConstantPool::new(p.tags, p.data),
         flags,
         this_class,

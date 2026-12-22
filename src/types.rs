@@ -176,7 +176,6 @@ macro_rules! flags {
 flags! {
     is_public = 1; is_private = 2; is_static = 8; is_final = 0x10; is_synchronized = 0x20;
     is_varargs = 0x80; is_native = 0x100; is_interface = 0x200; is_abstract = 0x400;
-    is_synthetic = 0x1000;
 }
 
 /// Index just past the field descriptor starting at `i`.

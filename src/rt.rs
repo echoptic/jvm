@@ -76,8 +76,6 @@ helpers! {
     Native native(I32, I64) I64;
     Abstract abstract_(I32);
     LinkTo link_to(I32, I32, I32) I32;
-    InitClass init_class_(I32);
-    Mirror mirror_(I32) I32;
     VerifyError verify_error(I32);
     Fmod fmod_(F64, F64) F64;
     Fmodf fmodf_(F32, F32) F32;
@@ -303,12 +301,6 @@ pub extern "C" fn link_to(kind: u32, recv: Ref, mn: Ref) -> u32 {
     if kind == Poly::LinkSpecial as u32 { m.0 } else { select(recv.klass(), m).0 }
 }
 
-extern "C" fn init_class_(k: K) {
-    let _ = init_class(k);
-}
-extern "C" fn mirror_(k: K) -> u32 {
-    mirror(k).z()
-}
 
 // ------------------------------------------------------------- types
 

@@ -139,9 +139,6 @@ impl Args {
     pub fn raw(self, i: usize) -> u64 {
         unsafe { *self.0.add(i) }
     }
-    pub fn set(self, i: usize, v: u64) {
-        unsafe { *self.0.add(i) = v }
-    }
     #[inline(always)]
     pub fn r(self, i: usize) -> Ref {
         Ref(self.raw(i) as u32)
@@ -156,9 +153,6 @@ impl Args {
     }
     pub fn z(self, i: usize) -> bool {
         self.raw(i) as u32 != 0
-    }
-    pub fn f(self, i: usize) -> f32 {
-        f32::from_bits(self.raw(i) as u32)
     }
     pub fn d(self, i: usize) -> f64 {
         f64::from_bits(self.raw(i))
@@ -397,11 +391,6 @@ pub struct Cells {
     chunks: Vec<P<[Ref; 256]>>,
     used: usize,
 }
-impl Cells {
-    pub fn count(&self) -> usize {
-        self.chunks.len().saturating_sub(1) * 256 + self.used
-    }
-}
 /// A permanent root cell holding `r`.
 pub fn new_cell(r: Ref) -> P<Ref> {
     let c = &mut vm().cells;
@@ -424,9 +413,9 @@ macro_rules! names {
 names! {
     init = b"<init>"; clinit = b"<clinit>"; object = b"java/lang/Object"; string = b"java/lang/String";
     class = b"java/lang/Class"; throwable = b"java/lang/Throwable"; cloneable = b"java/lang/Cloneable";
-    serializable = b"java/io/Serializable"; main = b"main"; main_desc = b"([Ljava/lang/String;)V";
+    serializable = b"java/io/Serializable";
     void_desc = b"()V"; string_ctor = b"(Ljava/lang/String;)V"; value = b"value"; hash = b"hash";
-    char_array = b"[C"; run = b"run"; run_desc = b"()Ljava/lang/Object;"; hidden = b"Ljava/lang/invoke/LambdaForm$Hidden;";
+    char_array = b"[C"; hidden = b"Ljava/lang/invoke/LambdaForm$Hidden;";
     int = b"I";
 }
 
@@ -1635,10 +1624,6 @@ impl Handle {
     #[inline]
     pub fn get(&self) -> Ref {
         self.t.handles[self.i]
-    }
-    pub fn set(&self, r: Ref) {
-        let mut t = self.t;
-        t.handles[self.i] = r;
     }
 }
 impl Drop for Handle {
