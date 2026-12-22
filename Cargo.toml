@@ -1,0 +1,25 @@
+[package]
+name = "jvm8"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+
+[dependencies]
+cranelift-codegen = { version = "0.139", default-features = false, features = ["std", "host-arch", "unwind"] }
+cranelift-frontend = "0.139"
+cranelift-native = "0.139"
+libc = "0.2"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+crc32fast = "1"
+rustc-hash = "2"
+hashbrown = { version = "0.16", default-features = false }
+
+[profile.release]
+opt-level = 3
+panic = "abort"
+debug = 1
+codegen-units = 4
+
+[profile.dev]
+opt-level = 1
+panic = "abort"

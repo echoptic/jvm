@@ -1,5 +1,3 @@
-zig-out/
-zig-out-rel/
-.zig-cache/
+target/
 tests/out/
 /jre

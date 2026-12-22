@@ -1,0 +1,4 @@
+# The garbage collector and stack traces walk the native stack by its chain
+# of frame pointers, through the VM's own frames too.
+[build]
+rustflags = ["-C", "force-frame-pointers=yes"]
