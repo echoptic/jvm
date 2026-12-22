@@ -25,14 +25,20 @@ pub const ENTRIES: &[Entry] = &[
         }
         Ok(find_declared(klass_of_mirror(a.r(0)), vm().n.clinit, vm().n.void_desc).is_some().v())
     }),
-    ("java/io/ObjectInputStream.bytesToFloats([BI[FII)V", |_, a| from_bytes(a, |b, o: &mut u32| *o = u32::from_be_bytes(b.try_into().unwrap()))),
-    ("java/io/ObjectInputStream.bytesToDoubles([BI[DII)V", |_, a| from_bytes(a, |b, o: &mut u64| *o = u64::from_be_bytes(b.try_into().unwrap()))),
+    ("java/io/ObjectInputStream.bytesToFloats([BI[FII)V", |_, a| from_bytes::<4>(a)),
+    ("java/io/ObjectInputStream.bytesToDoubles([BI[DII)V", |_, a| from_bytes::<8>(a)),
     // NaNs in the canonical form, as by floatToIntBits.
     ("java/io/ObjectOutputStream.floatsToBytes([FI[BII)V", |_, a| {
-        to_bytes(a, |v: &f32, b| b.copy_from_slice(&(if v.is_nan() { 0x7fc00000 } else { v.to_bits() }).to_be_bytes()))
+        to_bytes(a, |b| {
+            let v = f32::from_le_bytes(b);
+            if v.is_nan() { 0x7fc00000u32.to_be_bytes() } else { v.to_be_bytes() }
+        })
     }),
     ("java/io/ObjectOutputStream.doublesToBytes([DI[BII)V", |_, a| {
-        to_bytes(a, |v: &f64, b| b.copy_from_slice(&(if v.is_nan() { 0x7ff8000000000000 } else { v.to_bits() }).to_be_bytes()))
+        to_bytes(a, |b| {
+            let v = f64::from_le_bytes(b);
+            if v.is_nan() { 0x7ff8000000000000u64.to_be_bytes() } else { v.to_be_bytes() }
+        })
     }),
     // streams
     ("java/io/FileDescriptor.initIDs()V", NOOP),
@@ -341,24 +347,38 @@ fn time_zone() -> String {
 
 // ------------------------------------------------------------- serialization
 
-fn ranges<X: 'static>(arr: Ref, at: i32, n: i64) -> R<&'static mut [X]> {
+/// Checks that [at, at + n) is inside the array.
+fn check_range(arr: Ref, at: i32, n: i64) -> R<()> {
     if arr.is_null() {
         return Err(npe());
     }
     if at < 0 || n < 0 || at as i64 + n > arr.len() as i64 {
         return Err(throw_new("java/lang/ArrayIndexOutOfBoundsException"));
     }
-    Ok(&mut arr.data::<X>()[at as usize..][..n as usize])
+    Ok(())
 }
-fn from_bytes<X: 'static>(a: Args, f: fn(&[u8], &mut X)) -> R<u64> {
-    let (n, size) = (a.i(4) as i64, size_of::<X>());
-    let src = ranges::<u8>(a.r(0), a.i(1), n * size as i64)?;
-    src.chunks_exact(size).zip(ranges::<X>(a.r(2), a.i(3), n)?).for_each(|(b, o)| f(b, o));
+/// (byte[] src, at, X[] dst, at, n), from big-endian. The elements are
+/// `[u8; N]`s here: arrays are only 4-byte aligned.
+fn from_bytes<const N: usize>(a: Args) -> R<u64> {
+    let n = a.i(4) as i64;
+    check_range(a.r(0), a.i(1), n * N as i64)?;
+    check_range(a.r(2), a.i(3), n)?;
+    let dst = a.r(2).data_ptr() as *mut [u8; N];
+    for (i, b) in a.r(0).data::<u8>()[a.i(1) as usize..].chunks_exact(N).take(n as usize).enumerate() {
+        let mut v: [u8; N] = b.try_into().unwrap();
+        v.reverse();
+        unsafe { *dst.add(a.i(3) as usize + i) = v };
+    }
     Ok(0)
 }
-fn to_bytes<X: 'static>(a: Args, f: fn(&X, &mut [u8])) -> R<u64> {
-    let (n, size) = (a.i(4) as i64, size_of::<X>());
-    let dst = ranges::<u8>(a.r(2), a.i(3), n * size as i64)?;
-    ranges::<X>(a.r(0), a.i(1), n)?.iter().zip(dst.chunks_exact_mut(size)).for_each(|(v, b)| f(v, b));
+/// (X[] src, at, byte[] dst, at, n), to big-endian.
+fn to_bytes<const N: usize>(a: Args, f: fn([u8; N]) -> [u8; N]) -> R<u64> {
+    let n = a.i(4) as i64;
+    check_range(a.r(0), a.i(1), n)?;
+    check_range(a.r(2), a.i(3), n * N as i64)?;
+    let src = a.r(0).data_ptr() as *const [u8; N];
+    for (i, b) in a.r(2).data::<u8>()[a.i(3) as usize..].chunks_exact_mut(N).take(n as usize).enumerate() {
+        b.copy_from_slice(&f(unsafe { *src.add(a.i(1) as usize + i) }));
+    }
     Ok(0)
 }

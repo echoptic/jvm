@@ -287,13 +287,12 @@ fn generate(sig: ir::Signature, method: Option<M>, build: impl FnOnce(FunctionBu
     // One record per call instruction.
     let locs = buf.get_srclocs_sorted();
     let mut maps = buf.user_stack_maps().iter().peekable();
-    let mut frame = 0;
+    let frame = buf.frame_layout().map_or(0, |l| l.frame_to_fp_offset);
     let mut slots = vec![];
     let mut li = 0;
     let sites: Vec<Site> = buf
         .call_sites()
         .map(|s| {
-            frame = s.frame_offset.unwrap_or(0);
             let last = s.ret_addr - 1;
             while li < locs.len() && locs[li].end <= last {
                 li += 1;

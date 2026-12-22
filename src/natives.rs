@@ -980,7 +980,7 @@ fn load_elem(r: Ref, i: usize, k: Kind) -> u64 {
         Kind::Byte => (r.data::<i8>()[i] as i32).v(),
         Kind::Char => r.data::<u16>()[i] as u64,
         Kind::Short => (r.data::<i16>()[i] as i32).v(),
-        Kind::Long | Kind::Double => r.data::<u64>()[i],
+        Kind::Long | Kind::Double => r.wide(i),
         _ => r.data::<u32>()[i] as u64,
     }
 }
@@ -1013,7 +1013,7 @@ fn store_prim(r: Ref, i: usize, k: Kind, from: Kind, v: u64) -> R<u64> {
         1 => r.data::<u8>()[i] = v as u8,
         2 => r.data::<u16>()[i] = v as u16,
         4 => r.data::<u32>()[i] = v as u32,
-        _ => r.data::<u64>()[i] = v,
+        _ => r.set_wide(i, v),
     }
     Ok(0)
 }

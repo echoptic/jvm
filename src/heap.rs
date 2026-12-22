@@ -84,9 +84,20 @@ impl Ref {
     pub fn len(self) -> usize {
         self.get::<u32>(LENGTH) as usize
     }
-    /// The elements of an array. Valid until the next safepoint.
+    /// The elements of an array. Valid until the next safepoint. Objects are
+    /// only 4-byte aligned: see `wide` for long[] and double[].
     pub fn data<T>(self) -> &'static mut [T] {
+        const { assert!(align_of::<T>() <= 4) }
         unsafe { std::slice::from_raw_parts_mut((self.addr() + DATA as usize) as *mut T, self.len()) }
+    }
+    /// Element `i` of a long[] or double[].
+    pub fn wide(self, i: usize) -> u64 {
+        assert!(i < self.len());
+        unsafe { (self.data_ptr() as *const u64).add(i).read_unaligned() }
+    }
+    pub fn set_wide(self, i: usize, v: u64) {
+        assert!(i < self.len());
+        unsafe { (self.data_ptr() as *mut u64).add(i).write_unaligned(v) }
     }
     /// Raw pointer to element data, which is only 4-byte aligned.
     pub fn data_ptr(self) -> *mut u8 {

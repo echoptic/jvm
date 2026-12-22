@@ -296,7 +296,7 @@ fn resolve(_: T, a: Args) -> R<u64> {
     let Some(m) = find_method(owner, name, desc) else {
         // Signature-polymorphic methods resolve for any descriptor.
         if let Some(m) = poly_method(P::NULL, owner, name, desc)? {
-            set_method(a.r(0), m, INVOKE_VIRTUAL)?;
+            set_method(a.r(0), m, if m.is_static() { INVOKE_STATIC } else { INVOKE_VIRTUAL })?;
             return Ok(a.raw(0));
         }
         return Err(throw("java/lang/NoSuchMethodError", &format!("{}.{}{}", owner.name.show(), name.show(), desc.show())));

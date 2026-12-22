@@ -840,6 +840,7 @@ impl Tr<'_> {
             types.push(Ty::L);
         }
         types.extend(param_kinds(desc).map(Ty::of));
+        debug_assert!(self.stack.len() >= types.len(), "stack underflow at {pc} (opcode {op:#x}) in {}: {} with {:?}; code {:x?}", *self.m, Show(desc), self.stack, self.code);
         let at = self.stack.len() - types.len();
         let args: Vec<Value> = self.stack.drain(at..).map(|s| s.0).collect();
         let ret = ret_kind(desc);
