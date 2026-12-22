@@ -59,10 +59,10 @@ pub const ENTRIES: &[Entry] = &[
         if v.is_empty() { Ok(0) } else { Ok(string_array(&v)?.v()) }
     }),
     ("java/util/zip/Inflater.initIDs()V", NOOP),
-    ("java/util/zip/Inflater.init(Z)J", |_, a| Ok(leak(Inflate { z: Decompress::new(!a.z(0)), nowrap: a.z(0), adler: 1 }))),
+    ("java/util/zip/Inflater.init(Z)J", |_, a| Ok(leak(Inflate { z: None, done: false, nowrap: a.z(0), adler: 1 }))),
     ("java/util/zip/Inflater.setDictionary(J[BII)V", |_, a| {
         let x = at::<Inflate>(a, 0);
-        x.z.set_dictionary(byte_range(a, 1, AIOOBE)?).map_err(|_| illegal())?;
+        x.stream().set_dictionary(byte_range(a, 1, AIOOBE)?).map_err(|_| illegal())?;
         x.adler = 1;
         Ok(0)
     }),
@@ -70,7 +70,11 @@ pub const ENTRIES: &[Entry] = &[
     ("java/util/zip/Inflater.getAdler(J)I", |_, a| Ok(at::<Inflate>(a, 0).adler as u64)),
     ("java/util/zip/Inflater.reset(J)V", |_, a| {
         let x = at::<Inflate>(a, 0);
-        x.z.reset(!x.nowrap);
+        // Mostly a stream has ended, and `z` is gone already.
+        if let Some(z) = &mut x.z {
+            z.reset(!x.nowrap);
+        }
+        x.done = false;
         x.adler = 1;
         Ok(0)
     }),
@@ -232,9 +236,17 @@ fn zip_read(_: T, a: Args) -> R<u64> {
 // ------------------------------------------------------------- Inflater, Deflater
 
 struct Inflate {
-    z: Decompress,
+    /// Exists only while a stream is being read: it takes 40 KB, and many
+    /// programs leave their finished streams unclosed.
+    z: Option<Decompress>,
+    done: bool,
     nowrap: bool,
     adler: u32,
+}
+impl Inflate {
+    fn stream(&mut self) -> &mut Decompress {
+        self.z.get_or_insert_with(|| Decompress::new(!self.nowrap))
+    }
 }
 struct Deflate {
     z: Compress,
@@ -270,12 +282,22 @@ fn inflate(_: T, a: Args) -> R<u64> {
     let x = at::<Inflate>(a, 1);
     let out = byte_range(a, 2, AIOOBE)?;
     let (input, consumed) = input!(this, b"java/util/zip/Inflater");
-    let (i0, o0) = (x.z.total_in(), x.z.total_out());
-    let r = x.z.decompress(input, out, FlushDecompress::Sync);
-    let wrote = (x.z.total_out() - o0) as usize;
-    consumed(this, (x.z.total_in() - i0) as usize);
+    let finished = offset!(b"java/util/zip/Inflater", b"finished", b"Z");
+    if x.done {
+        this.set(finished, 1u8);
+        return Ok(0);
+    }
+    let z = x.stream();
+    let (i0, o0) = (z.total_in(), z.total_out());
+    let r = z.decompress(input, out, FlushDecompress::Sync);
+    let wrote = (z.total_out() - o0) as usize;
+    consumed(this, (z.total_in() - i0) as usize);
     match r {
-        Ok(Status::StreamEnd) => this.set(offset!(b"java/util/zip/Inflater", b"finished", b"Z"), 1u8),
+        Ok(Status::StreamEnd) => {
+            this.set(finished, 1u8);
+            x.done = true;
+            x.z = None;
+        }
         Ok(_) => {}
         Err(e) => match e.needs_dictionary() {
             Some(id) => {

@@ -79,7 +79,7 @@ impl Jit {
         unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), common as *mut u8, c.len()) };
         let env = |k: &str, d: &str| std::env::var(k).unwrap_or(d.into());
         Jit {
-            isa: make_isa(&env("JVM_OPT", "none"), &env("JVM_RA", "single_pass")),
+            isa: make_isa(&env("JVM_OPT", "none"), &env("JVM_RA", "backtracking")),
             ctx: Some(Box::new((Context::new(), FunctionBuilderContext::new()))),
             blobs: vec![],
             loops: FxHashMap::default(),
