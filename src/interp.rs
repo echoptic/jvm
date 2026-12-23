@@ -32,6 +32,8 @@ pub enum Tier {
     /// Not called yet.
     New,
     Interpreted,
+    /// The same, but its code is being made.
+    Queued,
     Compiled,
     Native,
     Poly,
@@ -240,7 +242,16 @@ unsafe fn invoke_other(t: T, mut m: M, args: *mut u64) -> u64 {
                     if m.heat < vm().jit.call_limit {
                         return run(t, m, args);
                     }
-                    jit::compile(m);
+                    jit::request(m);
+                    if m.tier == Tier::Interpreted {
+                        return run(t, m, args);
+                    }
+                }
+                Tier::Queued => {
+                    jit::install_finished();
+                    if m.tier == Tier::Queued {
+                        return run(t, m, args);
+                    }
                 }
                 Tier::Abstract => {
                     rt::abstract_(m);
@@ -311,7 +322,7 @@ pub fn call_java(m: M, args: &[u64]) -> R<u64> {
 /// and then the integer argument registers.
 pub unsafe extern "C" fn from_compiled(mut m: M, regs: *const u64, mut stack: *const u64) -> u64 {
     let t = cur();
-    if m.tier != Tier::Interpreted {
+    if !matches!(m.tier, Tier::Interpreted | Tier::Queued) {
         // Called this often, it is worth a direct way in.
         m.heat += 1;
         if m.heat >= vm().jit.call_limit && m.tier != Tier::New {
@@ -417,11 +428,10 @@ fn find_handler(m: M, pc: usize) -> Option<&'static Handler> {
     m.get().handlers.iter().filter(covers).find(|h| rt::catches(m, h.catch_type))
 }
 
-/// Continues the loop at `pc` of the frame `fr` in compiled code, which
-/// returns the method's result.
+/// Continues a loop of the frame `fr` in its compiled `code`, which returns
+/// the method's result.
 #[inline(never)]
-unsafe fn replace(t: T, m: M, fr: *mut Frame, pc: usize) -> u64 {
-    let code = jit::compile_loop(m, pc);
+unsafe fn replace(t: T, m: M, fr: *mut Frame, code: usize) -> u64 {
     unsafe {
         (*fr).holds = Holds::Nothing;
         let regs = [(*fr).base as u64, 0, 0, 0, 0, 0];
@@ -517,7 +527,10 @@ unsafe fn run(mut t: T, mut m: M, base: *mut u64) -> u64 {
                             if m.heat >= vm().jit.loop_limit {
                                 ip = ip.offset(off);
                                 (*fr).ip = ip;
-                                break 'run replace(t, m, fr, ip.offset_from(code) as usize);
+                                if let Some(c) = jit::loop_code(m, ip.offset_from(code) as usize) {
+                                    break 'run replace(t, m, fr, c);
+                                }
+                                continue;
                             }
                         }
                         ip = ip.offset(off);

@@ -43,6 +43,7 @@ Options:
   -Xint                   only interpret
   -Xcomp                  compile every method when it is first called
   -XX:CompileThreshold=<n>  calls after which a method is compiled
+  -Xbatch                 do not compile in the background
   -XX:-Inline             call even the smallest methods
   -verbose:gc             report every collection and a final memory summary
   -verbose:class          report every loaded class

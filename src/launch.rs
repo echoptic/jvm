@@ -17,6 +17,8 @@ pub struct Config {
     /// See `Jit::call_limit` and `loop_limit`.
     pub thresholds: Option<(u32, u32)>,
     pub inlining: bool,
+    /// Compile on another thread, if there is a second processor.
+    pub background: bool,
     pub props: Vec<(String, String)>,
 }
 impl Default for Config {
@@ -32,6 +34,7 @@ impl Default for Config {
             verbose_jit: false,
             thresholds: None,
             inlining: true,
+            background: true,
             props: vec![],
         }
     }
@@ -83,6 +86,9 @@ impl Config {
                 "-verbose:jit" => self.verbose_jit = true,
                 "-XX:+Inline" => self.inlining = true,
                 "-XX:-Inline" => self.inlining = false,
+                // HotSpot has both names.
+                "-Xbatch" | "-XX:-BackgroundCompilation" => self.background = false,
+                "-XX:+BackgroundCompilation" => self.background = true,
                 "-Xint" => self.thresholds = Some((u32::MAX, u32::MAX)),
                 "-Xcomp" => self.thresholds = Some((0, 0)),
                 _ => return Err(format!("unknown option {opt}")),
@@ -119,6 +125,7 @@ pub fn run(cfg: Config, main_class: &str, args: &[String], stack: usize) -> i32 
     v.verbose_class = cfg.verbose_class;
     v.jit.verbose = cfg.verbose_jit;
     v.jit.inlining = cfg.inlining;
+    v.jit.background &= cfg.background;
     if let Some(t) = cfg.thresholds {
         (v.jit.call_limit, v.jit.loop_limit) = t;
     }

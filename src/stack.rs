@@ -43,7 +43,7 @@ pub struct Blob {
     pub len: u32,
     /// Distance from the frame pointer down to the stack pointer at calls.
     pub frame: u32,
-    pub method: Option<M>,
+    pub method: M,
     pub scopes: Box<[Scope]>,
     pub sites: Box<[Site]>,
     /// Offsets of references from the stack pointer.
@@ -115,12 +115,10 @@ pub fn walk(t: T, mut f: impl FnMut(&Frame) -> bool) {
     while fp != 0 {
         if is_code(ret) {
             if let Some(blob) = find_blob(ret) {
-                if blob.method.is_some() {
-                    let off = (ret - blob.start) as u32;
-                    let i = blob.sites.binary_search_by_key(&off, |s| s.ret).unwrap_or_else(|_| panic!("no call site at {ret:#x}"));
-                    if !interpreted(fp, &mut f) || !f(&Frame::Compiled { blob, site: &blob.sites[i], fp }) {
-                        return;
-                    }
+                let off = (ret - blob.start) as u32;
+                let i = blob.sites.binary_search_by_key(&off, |s| s.ret).unwrap_or_else(|_| panic!("no call site at {ret:#x}"));
+                if !interpreted(fp, &mut f) || !f(&Frame::Compiled { blob, site: &blob.sites[i], fp }) {
+                    return;
                 }
             }
         }
@@ -161,7 +159,7 @@ pub fn trace(t: T, mut f: impl FnMut(M, u32) -> bool) {
                 }
                 at = s.call;
             }
-            f(blob.method.unwrap(), at)
+            f(blob.method, at)
         }
     });
 }

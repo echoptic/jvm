@@ -40,7 +40,7 @@ pub fn is_worth(m: M, depth: usize, sofar: usize) -> bool {
         if depth > MAX_DEPTH || sofar + len > TOTAL {
             return false;
         }
-        let hot = m.tier == Tier::Compiled || m.heat >= j.call_limit;
+        let hot = matches!(m.tier, Tier::Queued | Tier::Compiled) || m.heat >= j.call_limit;
         if !hot && (len > SMALL || m.heat < j.call_limit / 4) {
             return false;
         }

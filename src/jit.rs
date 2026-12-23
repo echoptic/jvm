@@ -8,6 +8,12 @@
 //! convention (int, reference: 32 bits). One register always holds the
 //! current `Thread`. After a call, a nonzero `Thread::exception` means the
 //! callee threw.
+//!
+//! Turning bytecode into Cranelift's IR reads the VM's data, so the thread
+//! that wants a method compiled does it. The larger part of the work, from
+//! IR to machine code, needs nothing of the VM and goes to a thread of its
+//! own. Meanwhile the method stays interpreted; its next call after that
+//! installs the code.
 use crate::arena;
 use crate::interp::Tier;
 use crate::rt;
@@ -22,15 +28,24 @@ use cranelift_codegen::isa::{CallConv, OwnedTargetIsa};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use rustc_hash::FxHashMap;
+use std::collections::VecDeque;
+use std::mem::take;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Instant;
 
 pub struct Jit {
     isa: OwnedTargetIsa,
-    ctx: Option<Box<(Context, FunctionBuilderContext)>>,
+    /// None while in use.
+    builder: Option<Box<FunctionBuilderContext>>,
+    /// Finished jobs, whose memory the next ones use.
+    spare: Vec<Box<Job>>,
+    compiler: Option<Compiler>,
+    /// Compile in the background, if there is a processor for it.
+    pub background: bool,
     /// All compiled code, by address.
     pub blobs: Vec<Blob>,
-    /// Code of loops that were hot while interpreted.
-    loops: FxHashMap<(M, usize), usize>,
+    /// Code of loops that were hot while interpreted; None: not ready.
+    loops: FxHashMap<(M, usize), Option<usize>>,
     /// Calls, and calls and iterations, before a method or loop is compiled.
     pub call_limit: u32,
     pub loop_limit: u32,
@@ -88,7 +103,10 @@ impl Jit {
         let env = |k: &str, d: &str| std::env::var(k).unwrap_or(d.into());
         Jit {
             isa: make_isa(&env("JVM_OPT", "none"), &env("JVM_RA", "backtracking")),
-            ctx: Some(Box::new((Context::new(), FunctionBuilderContext::new()))),
+            builder: Some(Box::default()),
+            spare: vec![],
+            compiler: None,
+            background: std::thread::available_parallelism().is_ok_and(|n| n.get() > 1),
             blobs: vec![],
             loops: FxHashMap::default(),
             call_limit: 1000,
@@ -271,80 +289,208 @@ pub fn java_sig(args: &[Ty], ret: Kind) -> ir::Signature {
 
 // ------------------------------------------------------------- compiling
 
-/// Builds a function with `build` and installs its code.
-fn generate(sig: ir::Signature, method: Option<M>, build: impl FnOnce(FunctionBuilder) -> Vec<Scope>) -> usize {
-    let j = &mut vm().jit;
-    let mut c = j.ctx.take().expect("compilation is not reentrant");
-    let (ctx, fctx) = &mut *c;
-    ctx.clear();
-    ctx.func.name = UserFuncName::user(0, 0);
-    ctx.func.signature = sig;
+/// A function on its way from IR to machine code. It has no pointers to the
+/// VM's data, so that any thread can work on it.
+struct Job {
+    ctx: Context,
+    sites: Vec<Site>,
+    slots: Vec<u32>,
+    /// `Blob::frame`.
+    frame: u32,
+    compile_ns: u64,
+}
+/// What a job is for.
+struct Purpose {
+    method: M,
+    /// Set if this is not all of `method`, but its loop here.
+    at_loop: Option<usize>,
+    scopes: Vec<Scope>,
+    build_ns: u64,
+}
+
+/// The thread that compiles in the background.
+struct Compiler {
+    jobs: Sender<Box<Job>>,
+    finished: Receiver<Box<Job>>,
+    /// Of the jobs sent and not yet received back, which come in order.
+    pending: VecDeque<Purpose>,
+}
+/// Jobs that may be pending: a full queue makes methods stay interpreted a
+/// little longer, instead of using more memory.
+const MAX_PENDING: usize = 8;
+const MAX_SPARE: usize = 2;
+
+impl Compiler {
+    fn start(isa: OwnedTargetIsa) -> Option<Compiler> {
+        let (jobs, todo) = channel::<Box<Job>>();
+        let (done, finished) = channel();
+        let work = move || {
+            for mut job in todo {
+                job.compile(&isa);
+                if done.send(job).is_err() {
+                    break;
+                }
+            }
+        };
+        std::thread::Builder::new().name("JIT compiler".into()).spawn(work).ok()?;
+        Some(Compiler { jobs, finished, pending: VecDeque::new() })
+    }
+}
+
+/// Builds a function's IR with `build`.
+fn prepare(sig: ir::Signature, method: M, at_loop: Option<usize>, build: impl FnOnce(FunctionBuilder) -> Vec<Scope>) -> (Box<Job>, Purpose) {
     let t0 = Instant::now();
-    let scopes = build(FunctionBuilder::new(&mut ctx.func, fctx));
-    let t1 = Instant::now();
-    if j.log && std::env::var("JVM_LOGJIT").is_ok_and(|v| method.is_some_and(|m| m.to_string().contains(&v)) && v.len() > 1) {
-        eprintln!("{}\n{}", *method.unwrap(), ctx.func.display());
-        ctx.set_disasm(true);
-    } else {
-        ctx.set_disasm(false);
+    let j = &mut vm().jit;
+    let mut builder = j.builder.take().expect("compilation is not reentrant");
+    let mut job = j.spare.pop().unwrap_or_else(|| Box::new(Job { ctx: Context::new(), sites: vec![], slots: vec![], frame: 0, compile_ns: 0 }));
+    job.ctx.clear();
+    job.ctx.func.name = UserFuncName::testcase(method.to_string());
+    job.ctx.func.signature = sig;
+    let scopes = build(FunctionBuilder::new(&mut job.ctx.func, &mut builder));
+    let j = &mut vm().jit;
+    j.builder = Some(builder);
+    let log = j.log && std::env::var("JVM_LOGJIT").is_ok_and(|v| v.len() > 1 && method.to_string().contains(&v));
+    if log {
+        eprintln!("{}", job.ctx.func.display());
     }
-    if let Err(e) = ctx.compile(&*j.isa, &mut ControlPlane::default()) {
-        let e = format!("{:?}", e.inner);
-        eprintln!("{}", ctx.func.display());
-        panic!("compiling {}: {e}", method.map_or("thunk".into(), |m| m.to_string()));
+    job.ctx.set_disasm(log);
+    (job, Purpose { method, at_loop, scopes, build_ns: t0.elapsed().as_nanos() as u64 })
+}
+
+impl Job {
+    /// Makes machine code of the IR. This does not touch the VM.
+    fn compile(&mut self, isa: &OwnedTargetIsa) {
+        let t0 = Instant::now();
+        let ctx = &mut self.ctx;
+        if let Err(e) = ctx.compile(&**isa, &mut ControlPlane::default()) {
+            let e = format!("{:?}", e.inner);
+            eprintln!("{}", ctx.func.display());
+            panic!("compiling {}: {e}", ctx.func.name);
+        }
+        let cc = ctx.compiled_code().unwrap();
+        if let Some(d) = &cc.vcode {
+            eprintln!("{d}");
+        }
+        let buf = &cc.buffer;
+        for r in buf.relocs() {
+            panic!("unexpected relocation {:?} in compiled code", r.kind as Reloc);
+        }
+        // One record per call instruction.
+        let locs = buf.get_srclocs_sorted();
+        let mut maps = buf.user_stack_maps().iter().peekable();
+        self.frame = buf.frame_layout().map_or(0, |l| l.frame_to_fp_offset);
+        let mut slots = vec![];
+        let mut li = 0;
+        self.sites = buf
+            .call_sites()
+            .map(|s| {
+                let last = s.ret_addr - 1;
+                while li < locs.len() && locs[li].end <= last {
+                    li += 1;
+                }
+                let at = locs.get(li).filter(|l| l.start <= last).map_or(0, |l| l.loc.as_abs().bits().saturating_sub(1));
+                let first = slots.len() as u32;
+                while maps.peek().is_some_and(|m| m.0 < s.ret_addr) {
+                    maps.next();
+                }
+                if maps.peek().is_some_and(|m| m.0 == s.ret_addr) {
+                    slots.extend(maps.next().unwrap().2.entries().map(|(_, off)| off));
+                }
+                Site { ret: s.ret_addr, at, first, count: slots.len() as u32 - first }
+            })
+            .collect();
+        self.slots = slots;
+        self.compile_ns = t0.elapsed().as_nanos() as u64;
     }
-    let cc = ctx.compiled_code().unwrap();
-    if let Some(d) = &cc.vcode {
-        eprintln!("{d}");
-    }
-    let buf = &cc.buffer;
-    let code = buf.data();
-    let at = arena::alloc_code(code.len());
-    unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len()) };
-    for r in buf.relocs() {
-        panic!("unexpected relocation {:?} in compiled code", r.kind as Reloc);
-    }
-    // One record per call instruction.
-    let locs = buf.get_srclocs_sorted();
-    let mut maps = buf.user_stack_maps().iter().peekable();
-    let frame = buf.frame_layout().map_or(0, |l| l.frame_to_fp_offset);
-    let mut slots = vec![];
-    let mut li = 0;
-    let sites: Vec<Site> = buf
-        .call_sites()
-        .map(|s| {
-            let last = s.ret_addr - 1;
-            while li < locs.len() && locs[li].end <= last {
-                li += 1;
-            }
-            let at = locs.get(li).filter(|l| l.start <= last).map_or(0, |l| l.loc.as_abs().bits().saturating_sub(1));
-            let first = slots.len() as u32;
-            while maps.peek().is_some_and(|m| m.0 < s.ret_addr) {
-                maps.next();
-            }
-            if maps.peek().is_some_and(|m| m.0 == s.ret_addr) {
-                slots.extend(maps.next().unwrap().2.entries().map(|(_, off)| off));
-            }
-            Site { ret: s.ret_addr, at, first, count: slots.len() as u32 - first }
-        })
-        .collect();
+}
+
+/// Makes the code of a finished job runnable.
+fn install(mut job: Box<Job>, of: Purpose) -> usize {
+    let j = &mut vm().jit;
+    let code = job.ctx.compiled_code().unwrap().buffer.data();
     let len = code.len() as u32;
-    j.blobs.push(Blob { start: at, len, frame, method, scopes: scopes.into(), sites: sites.into(), slots: slots.into() });
-    if let (Some(f), Some(m)) = (&mut j.perf_map, method) {
+    let start = arena::alloc_code(code.len());
+    unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), start as *mut u8, code.len()) };
+    let mut m = of.method;
+    let (sites, slots) = (take(&mut job.sites).into(), take(&mut job.slots).into());
+    j.blobs.push(Blob { start, len, frame: job.frame, method: m, scopes: of.scopes.into(), sites, slots });
+    j.stats.methods += 1;
+    j.stats.code_bytes += len as usize;
+    j.stats.build_ns += of.build_ns;
+    j.stats.compile_ns += job.compile_ns;
+    if let Some(f) = &mut j.perf_map {
         use std::io::Write;
-        let _ = writeln!(f, "{at:x} {len:x} {}", *m);
+        let _ = writeln!(f, "{start:x} {len:x} {}", *m);
     }
-    j.stats.methods += method.is_some() as usize;
-    j.stats.code_bytes += code.len();
-    j.stats.build_ns += (t1 - t0).as_nanos() as u64;
-    j.stats.compile_ns += t1.elapsed().as_nanos() as u64;
     if j.log {
-        if let Some(m) = method {
-            eprintln!("[jit {} bytecodes -> {len} bytes, {} us: {}]", m.code.len(), t0.elapsed().as_micros(), *m);
+        eprintln!("[jit {} bytecodes -> {len} bytes, {} us: {}]", m.code.len(), (of.build_ns + job.compile_ns) / 1000, *m);
+    }
+    if let Some(pc) = of.at_loop {
+        j.loops.insert((m, pc), Some(start));
+    } else {
+        m.entry = start;
+        if matches!(m.tier, Tier::New | Tier::Interpreted | Tier::Queued) {
+            m.tier = Tier::Compiled;
         }
     }
-    j.ctx = Some(c);
-    at
+    if j.spare.len() < MAX_SPARE {
+        j.spare.push(job);
+    }
+    start
+}
+
+/// Compiles and installs a job right away.
+fn finish((mut job, of): (Box<Job>, Purpose)) -> usize {
+    job.compile(&vm().jit.isa);
+    install(job, of)
+}
+
+/// Installs what the compiler thread has finished.
+pub fn install_finished() {
+    while let Some(c) = &mut vm().jit.compiler {
+        let Ok(job) = c.finished.try_recv() else { return };
+        let of = c.pending.pop_front().unwrap();
+        install(job, of);
+    }
+}
+
+/// Is there a compiler thread that can take a job? Starts it if needed.
+fn has_room() -> bool {
+    install_finished();
+    let j = &mut vm().jit;
+    if j.compiler.is_none() {
+        j.compiler = Compiler::start(j.isa.clone());
+        // Without a thread, everything is compiled right away.
+        j.background = j.compiler.is_some();
+    }
+    j.compiler.as_ref().is_none_or(|c| c.pending.len() < MAX_PENDING)
+}
+/// Hands `job` to the compiler thread.
+fn send((job, of): (Box<Job>, Purpose)) {
+    match &mut vm().jit.compiler {
+        Some(c) => {
+            c.pending.push_back(of);
+            c.jobs.send(job).expect("the compiler thread runs forever");
+        }
+        None => {
+            finish((job, of));
+        }
+    }
+}
+
+/// Gets hot `m` compiled, now or in the background. If neither, it asks
+/// again soon.
+pub fn request(mut m: M) {
+    let j = &vm().jit;
+    if !j.background || j.call_limit == 0 {
+        compile(m);
+    } else if has_room() {
+        let job = prepare_method(m);
+        m.tier = Tier::Queued;
+        send(job);
+    } else {
+        m.heat = j.call_limit - (j.call_limit / 8).max(1);
+    }
 }
 
 /// The source location of `stack::position` `at`.
@@ -352,53 +498,61 @@ pub fn loc(at: u32) -> SourceLoc {
     SourceLoc::new(at + 1)
 }
 
-pub fn compile(mut m: M) {
+/// Compiles `m` right away.
+pub fn compile(m: M) {
+    finish(prepare_method(m));
+}
+fn prepare_method(m: M) -> (Box<Job>, Purpose) {
     let args = arg_types(m);
     let sig = java_sig(&args, m.ret);
     vm().jit.stats.bytecodes += m.code.len();
-    let at = if m.poly != Poly::None {
-        generate(sig, Some(m), |b| {
+    prepare(sig, m, None, |mut b| {
+        if m.poly != Poly::None {
             poly_body(b, m, &args);
-            vec![]
-        })
-    } else if m.flags.is_abstract() {
-        generate(sig, Some(m), |mut b| {
+        } else if m.flags.is_abstract() {
             let (t, _) = start(&mut b);
             let mv = b.ins().iconst(ty::I32, m.0 as i64);
             call_helper(&mut b, t, rt::H::Abstract, &[mv]);
             zero_return(&mut b, m.ret);
             b.seal_all_blocks();
             finalize(b);
-            vec![]
-        })
-    } else if m.native.is_some() || m.flags.is_native() {
-        generate(sig, Some(m), |b| {
+        } else if m.native.is_some() || m.flags.is_native() {
             native_body(b, m, &args);
-            vec![]
-        })
-    } else {
-        generate(sig, Some(m), |b| crate::translate::translate(b, m, &args, None))
-    };
-    m.entry = at;
-    if matches!(m.tier, Tier::New | Tier::Interpreted) {
-        m.tier = Tier::Compiled;
-    }
+        } else {
+            return crate::translate::translate(b, m, &args, None);
+        }
+        vec![]
+    })
 }
 
 /// Code that takes over an interpreted frame of `m`, given its address, at
-/// the loop at `pc`. It returns what the method does.
-pub fn compile_loop(m: M, pc: usize) -> usize {
-    if let Some(&a) = vm().jit.loops.get(&(m, pc)) {
-        return a;
+/// the loop at `pc`. It returns what the method does. None: not yet, but it
+/// is on its way, and `m` asks again soon.
+pub fn loop_code(mut m: M, pc: usize) -> Option<usize> {
+    install_finished();
+    let known = vm().jit.loops.get(&(m, pc)).copied();
+    if let Some(Some(code)) = known {
+        return Some(code);
     }
-    let from = (pc, crate::flow::state_at(m, pc));
-    let mut sig = java_sig(&[], m.ret);
-    sig.params.push(AbiParam::new(ty::I64));
-    vm().jit.stats.bytecodes += m.code.len();
-    vm().jit.stats.loops += 1;
-    let at = generate(sig, Some(m), |b| crate::translate::translate(b, m, &[], Some(from)));
-    vm().jit.loops.insert((m, pc), at);
-    at
+    let j = &vm().jit;
+    let now = !j.background || j.loop_limit == 0;
+    if known.is_none() && (now || has_room()) {
+        let from = (pc, crate::flow::state_at(m, pc));
+        let mut sig = java_sig(&[], m.ret);
+        sig.params.push(AbiParam::new(ty::I64));
+        let j = &mut vm().jit;
+        j.stats.bytecodes += m.code.len();
+        j.stats.loops += 1;
+        let job = prepare(sig, m, Some(pc), |b| crate::translate::translate(b, m, &[], Some(from)));
+        if now {
+            return Some(finish(job));
+        }
+        vm().jit.loops.insert((m, pc), None);
+        send(job);
+    }
+    let limit = vm().jit.loop_limit;
+    m.heat = limit - (limit / 16).max(1);
+    None
 }
 
 /// Calls runtime helper `h` through the thread's helper table.

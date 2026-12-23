@@ -2,13 +2,14 @@
 # Usage: tests/run.sh [Class...]   (default: every tests/*.java except Bench)
 # Compiles the tests for Java 8 and diffs the VM's output against
 # tests/expected/<Class>.txt if present (Java 8 specific output), otherwise
-# against a reference JVM on PATH. Each test runs four times: normally,
-# only interpreted, compiled from the first call, and compiled after a few
-# calls, which mixes both kinds of frames the most.
+# against a reference JVM on PATH. Each test runs five times: normally,
+# only interpreted, compiled from the first call, compiled after a few
+# calls, which mixes both kinds of frames the most, and without compiling in
+# the background.
 # JVM=<path> tests another executable, MODES=... other options.
 cd "$(dirname "$0")" || exit 1
 JVM=${JVM:-../target/release/jvm8}
-MODES=${MODES:-"-Xmx32m -Xint -Xcomp -XX:CompileThreshold=3"}
+MODES=${MODES:-"-Xmx32m -Xint -Xcomp -XX:CompileThreshold=3 -Xbatch"}
 mkdir -p out
 classes=${*:-$(ls *.java | sed 's/\.java$//' | grep -v '^Bench$')}
 for cls in $classes; do sources="$sources $cls.java"; done
