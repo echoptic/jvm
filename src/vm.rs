@@ -285,6 +285,7 @@ pub struct Thread {
     pub young_start: u32,
     /// Bytecode index of the instruction being thrown from, for helpers
     /// called from a block shared by many instructions.
+    /// The `stack::position` of an implicit exception.
     pub throw_pc: u32,
     /// Native stack address below which a Java call overflows.
     pub stack_limit: usize,

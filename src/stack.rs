@@ -4,7 +4,8 @@
 //! stack is a linked list of frames. A frame whose return address points
 //! into compiled code was called by a compiled method; that call site's
 //! record says which method and bytecode it is, and where in the caller's
-//! frame its live references are.
+//! frame its live references are. If the compiler put the code of other
+//! methods there, one frame stands for several Java frames (`Scope`).
 //!
 //! The interpreter links its own frames. They too live on the native stack,
 //! so comparing addresses tells how the two kinds interleave.
@@ -16,14 +17,26 @@ use crate::vm::{M, T, cur, vm};
 pub struct Site {
     /// Return address, relative to the code's start.
     pub ret: u32,
-    pub pc: u32,
+    /// Its `position`.
+    pub at: u32,
     /// Its live references: a range of `Blob::slots`.
     pub first: u32,
     pub count: u32,
 }
 
-/// The bytecode index is in `Thread::throw_pc`.
-pub const PC_IN_THREAD: u32 = 0x10000;
+/// A place in a compiled method's bytecode or in that of a method inlined
+/// there, which has its number in `Blob::scopes`, plus one, as its scope.
+pub fn position(scope: u32, pc: u32) -> u32 {
+    scope << 16 | pc
+}
+/// The position is in `Thread::throw_pc`.
+pub const PC_IN_THREAD: u32 = 0x7fff_0000;
+
+/// A method whose code replaced a call at position `call`.
+pub struct Scope {
+    pub method: M,
+    pub call: u32,
+}
 
 pub struct Blob {
     pub start: usize,
@@ -31,6 +44,7 @@ pub struct Blob {
     /// Distance from the frame pointer down to the stack pointer at calls.
     pub frame: u32,
     pub method: Option<M>,
+    pub scopes: Box<[Scope]>,
     pub sites: Box<[Site]>,
     /// Offsets of references from the stack pointer.
     pub slots: Box<[u32]>,
@@ -138,6 +152,16 @@ pub fn visit(t: T, f: &mut dyn FnMut(*mut u32)) {
 pub fn trace(t: T, mut f: impl FnMut(M, u32) -> bool) {
     walk(t, |fr| match fr {
         Frame::Interpreted(i) => i.holds == Holds::Nothing || f(i.m, i.pc()),
-        Frame::Compiled { blob, site, .. } => f(blob.method.unwrap(), if site.pc == PC_IN_THREAD { t.throw_pc } else { site.pc }),
+        Frame::Compiled { blob, site, .. } => {
+            let mut at = if site.at == PC_IN_THREAD { t.throw_pc } else { site.at };
+            while at >> 16 != 0 {
+                let s = &blob.scopes[(at >> 16) as usize - 1];
+                if !f(s.method, at & 0xffff) {
+                    return false;
+                }
+                at = s.call;
+            }
+            f(blob.method.unwrap(), at)
+        }
     });
 }

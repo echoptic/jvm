@@ -17,6 +17,7 @@ use crate::heap::{DATA, LENGTH};
 use crate::inline;
 use crate::jit::{MEM, Ty, arg_types, call_helper, finalize, java_sig, loc, zero_return};
 use crate::rt::{self, H, HEADER_KLASS, S, site};
+use crate::stack::{PC_IN_THREAD, Scope, position};
 use crate::types::*;
 use crate::vm::*;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
@@ -27,6 +28,10 @@ use std::collections::BTreeSet;
 use std::mem::offset_of;
 
 type Ctx = u32;
+
+/// Positions have 15 bits for the scope, as Cranelift's source locations
+/// have 31, and the last ones are taken.
+const MAX_SCOPES: usize = 0x7f00;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Trap {
@@ -41,12 +46,18 @@ struct BlockInfo {
     done: bool,
 }
 
-struct Tr<'a> {
-    b: FunctionBuilder<'a>,
+/// A method being translated: the one to compile, or one whose code replaces
+/// a call in another body.
+struct Body {
     m: M,
     k: K,
     code: &'static [u8],
-    t: Value,
+    /// Its number in the upper half of a position (see `stack::position`).
+    scope: u32,
+    /// The bytecode index of the replaced call in the outer body.
+    call_pc: usize,
+    /// Where it returns to; None: the compiled method returns.
+    done: Option<Block>,
     leaders: Vec<bool>,
     blocks: FxHashMap<(u32, Ctx), BlockInfo>,
     work: BTreeSet<(Ctx, u32)>,
@@ -56,17 +67,64 @@ struct Tr<'a> {
     locals: FxHashMap<(u16, Ty), Variable>,
     stack_vars: FxHashMap<(u16, Ty), Variable>,
     stack: Vec<(Value, Ty)>,
-    /// Known not null, within the current block.
-    nonnull: FxHashSet<Value>,
-    consts: FxHashMap<Value, i64>,
-    /// The locals of a method whose code replaces a call (see inline.rs).
-    inlined: Option<Vec<Option<Value>>>,
+    /// Instead of `locals` if the code has no branches.
+    values: Option<Vec<Option<Value>>>,
     /// `this`, if local 0 is never reassigned.
     this: Option<Value>,
+    /// Known not null in all of it.
+    nonnull: FxHashSet<Value>,
     /// Blocks where control goes with an exception pending, by the handlers
     /// that cover the throwing instruction.
     landings: FxHashMap<(Vec<u16>, Ctx), Block>,
     landing_work: Vec<(Vec<u16>, Ctx, Block)>,
+}
+impl Body {
+    fn new(m: M, leaders: Vec<bool>) -> Body {
+        Body {
+            m,
+            k: m.klass,
+            code: &m.get().code,
+            scope: 0,
+            call_pc: 0,
+            done: None,
+            leaders,
+            blocks: FxHashMap::default(),
+            work: BTreeSet::new(),
+            ctxs: vec![(0, 0)],
+            ctx: 0,
+            locals: FxHashMap::default(),
+            stack_vars: FxHashMap::default(),
+            stack: vec![],
+            values: None,
+            this: None,
+            nonnull: FxHashSet::default(),
+            landings: FxHashMap::default(),
+            landing_work: vec![],
+        }
+    }
+    /// The handlers that cover `pc`.
+    fn handlers(&self, pc: usize) -> Vec<u16> {
+        let p = pc as u16;
+        let covers = |i: &u16| {
+            let h = &self.m.handlers[*i as usize];
+            h.start <= p && p < h.end
+        };
+        (0..self.m.handlers.len() as u16).filter(covers).collect()
+    }
+}
+
+struct Tr<'a> {
+    b: FunctionBuilder<'a>,
+    t: Value,
+    body: Body,
+    /// The bodies around `body`, the compiled method first.
+    outer: Vec<Body>,
+    scopes: Vec<Scope>,
+    /// Bytecodes of all inlined methods so far.
+    inlined: usize,
+    /// Known not null, within the current block.
+    nonnull: FxHashSet<Value>,
+    consts: FxHashMap<Value, i64>,
     traps: FxHashMap<(Trap, Block), Block>,
     exit: Option<Block>,
     /// The monitor of a synchronized method.
@@ -108,87 +166,87 @@ pub fn i32_at(c: &[u8], i: usize) -> i32 {
 /// index and the types of the frame's slots there.
 pub type Takeover = (usize, crate::flow::State);
 
-pub fn translate(b: FunctionBuilder, m: M, args: &[Ty], from: Option<Takeover>) {
-    let code: &'static [u8] = &m.get().code;
+/// Returns the calls that were replaced with the callee's code.
+pub fn translate(b: FunctionBuilder, m: M, args: &[Ty], from: Option<Takeover>) -> Vec<Scope> {
+    let shape = Outline::of(m);
     let mut tr = Tr {
         b,
-        m,
-        k: m.klass,
-        code,
         t: Value::from_u32(0),
-        leaders: vec![false; code.len() + 1],
-        blocks: FxHashMap::default(),
-        work: BTreeSet::new(),
-        ctxs: vec![(0, 0)],
-        ctx: 0,
-        locals: FxHashMap::default(),
-        stack_vars: FxHashMap::default(),
-        stack: vec![],
+        body: Body::new(m, shape.leaders),
+        outer: vec![],
+        scopes: vec![],
+        inlined: 0,
         nonnull: FxHashSet::default(),
         consts: FxHashMap::default(),
-        inlined: None,
-        this: None,
-        landings: FxHashMap::default(),
-        landing_work: vec![],
         traps: FxHashMap::default(),
         exit: None,
         lock: None,
     };
-    tr.run(args, from);
+    tr.run(args, from, shape.this_written, shape.calls);
     tr.b.seal_all_blocks();
     finalize(tr.b);
+    tr.scopes
+}
+
+/// What a method's code looks like at a glance.
+pub struct Outline {
+    /// Bytecode indexes where a basic block starts, except 0.
+    leaders: Vec<bool>,
+    pub branches: bool,
+    this_written: bool,
+    calls: bool,
+}
+impl Outline {
+    pub fn of(m: M) -> Outline {
+        let code = &m.get().code;
+        let mut leaders = vec![false; code.len() + 1];
+        let mut o = Outline { leaders: vec![], branches: !m.handlers.is_empty(), this_written: false, calls: m.flags.is_synchronized() };
+        let mut pc = 0;
+        while pc < code.len() {
+            let op = code[pc];
+            let next = pc + instr_len(code, pc);
+            let mut to = |offset: i32| leaders[(pc as i32 + offset) as usize] = true;
+            match op {
+                0x99..=0xa8 | 0xc6 | 0xc7 => to(i16_at(code, pc + 1)),
+                0xc8 | 0xc9 => to(i32_at(code, pc + 1)),
+                0xaa | 0xab => {
+                    let p = (pc + 4) & !3;
+                    to(i32_at(code, p));
+                    for q in (p + 12..next).step_by(if op == 0xaa { 4 } else { 8 }) {
+                        to(i32_at(code, q));
+                    }
+                }
+                0x4b => o.this_written = true,
+                0x3a if code[pc + 1] == 0 => o.this_written = true,
+                0xc4 if code[pc + 1] == 0x3a && u16_at(code, pc + 2) == 0 => o.this_written = true,
+                0xb6..=0xba => o.calls = true,
+                // Not the end of straight-line code, or not valid.
+                0xbf | 0xca.. => o.branches |= next < code.len(),
+                _ => {}
+            }
+            if matches!(op, 0x99..=0xa8 | 0xaa | 0xab | 0xc6..=0xc9) {
+                o.branches = true;
+                leaders[next] = true;
+            }
+            pc = next;
+        }
+        for h in m.handlers.iter() {
+            leaders[h.handler as usize] = true;
+        }
+        o.leaders = leaders;
+        o
+    }
 }
 
 const NO_ARGS: [BlockArg; 0] = [];
 
 impl Tr<'_> {
-    fn run(&mut self, args: &[Ty], from: Option<Takeover>) {
-        let code = self.code;
-        // Block leaders.
-        let (mut this_written, mut has_calls) = (false, self.m.flags.is_synchronized());
-        let mut pc = 0;
-        while pc < code.len() {
-            let op = code[pc];
-            let next = pc + instr_len(code, pc);
-            match op {
-                0x99..=0xa8 | 0xc6 | 0xc7 => {
-                    self.leaders[(pc as i32 + i16_at(code, pc + 1)) as usize] = true;
-                    self.leaders[next] = true;
-                }
-                0xc8 | 0xc9 => {
-                    self.leaders[(pc as i32 + i32_at(code, pc + 1)) as usize] = true;
-                    self.leaders[next] = true;
-                }
-                0xaa => {
-                    let p = (pc + 4) & !3;
-                    self.leaders[(pc as i32 + i32_at(code, p)) as usize] = true;
-                    for q in (p + 12..next).step_by(4) {
-                        self.leaders[(pc as i32 + i32_at(code, q)) as usize] = true;
-                    }
-                }
-                0xab => {
-                    let p = (pc + 4) & !3;
-                    self.leaders[(pc as i32 + i32_at(code, p)) as usize] = true;
-                    for q in (p + 12..next).step_by(8) {
-                        self.leaders[(pc as i32 + i32_at(code, q)) as usize] = true;
-                    }
-                }
-                0x4b => this_written = true,
-                0x3a if code[pc + 1] == 0 => this_written = true,
-                0xc4 if code[pc + 1] == 0x3a && u16_at(code, pc + 2) == 0 => this_written = true,
-                0xb6..=0xba => has_calls = true,
-                _ => {}
-            }
-            pc = next;
-        }
-        for h in self.m.handlers.iter() {
-            self.leaders[h.handler as usize] = true;
-        }
-
+    fn run(&mut self, args: &[Ty], from: Option<Takeover>, this_written: bool, has_calls: bool) {
+        let m = self.body.m;
         let entry = self.b.create_block();
         self.b.append_block_params_for_function_params(entry);
         self.b.switch_to_block(entry);
-        self.b.set_srcloc(loc(0));
+        self.at(0);
         self.t = self.b.ins().get_pinned_reg(ty::I64);
         let params = self.b.block_params(entry).to_vec();
         if let Some((_, state)) = &from {
@@ -200,8 +258,8 @@ impl Tr<'_> {
             if a == Ty::L {
                 self.b.declare_value_needs_stack_map(v);
             }
-            if i == 0 && !self.m.is_static() && !this_written {
-                self.this = Some(v);
+            if i == 0 && !m.is_static() && !this_written {
+                self.body.this = Some(v);
             } else {
                 self.set_local(index, a, v);
             }
@@ -215,13 +273,13 @@ impl Tr<'_> {
             self.b.ins().brif(low, over, &NO_ARGS, ok, &NO_ARGS);
             self.b.switch_to_block(over);
             self.helper(H::StackOverflow, &[]);
-            zero_return(&mut self.b, self.m.ret);
+            zero_return(&mut self.b, m.ret);
             self.b.switch_to_block(ok);
         }
         // The interpreter unlocks what it has locked.
-        if self.m.flags.is_synchronized() && from.is_none() {
-            let obj = if self.m.is_static() {
-                match rt::mirror_cell(self.k) {
+        if m.flags.is_synchronized() && from.is_none() {
+            let obj = if m.is_static() {
+                match rt::mirror_cell(self.body.k) {
                     Ok(cell) => {
                         let a = self.b.ins().iconst(ty::I64, cell as i64);
                         self.b.ins().load(ty::I32, MEM, a, 0)
@@ -240,23 +298,12 @@ impl Tr<'_> {
             let (bad, ok) = (self.cold_block(), self.b.create_block());
             self.b.ins().brif(exc, bad, &NO_ARGS, ok, &NO_ARGS);
             self.b.switch_to_block(bad);
-            zero_return(&mut self.b, self.m.ret);
+            zero_return(&mut self.b, m.ret);
             self.b.switch_to_block(ok);
             self.lock = Some(v);
         }
         self.goto(from.map_or(0, |f| f.0));
-
-        loop {
-            if let Some((ctx, pc)) = self.work.pop_first() {
-                self.ctx = ctx;
-                self.bytecodes(pc as usize);
-            } else if let Some((list, ctx, block)) = self.landing_work.pop() {
-                self.ctx = ctx;
-                self.landing_body(list, block);
-            } else {
-                break;
-            }
-        }
+        self.blocks();
         for ((kind, out), b) in std::mem::take(&mut self.traps) {
             self.trap_body(kind, out, b);
         }
@@ -266,13 +313,28 @@ impl Tr<'_> {
                 let v = self.b.use_var(v);
                 self.helper(H::Unlock, &[v]);
             }
-            zero_return(&mut self.b, self.m.ret);
+            zero_return(&mut self.b, m.ret);
+        }
+    }
+
+    /// Translates everything reachable in the current body.
+    fn blocks(&mut self) {
+        loop {
+            if let Some((ctx, pc)) = self.body.work.pop_first() {
+                self.body.ctx = ctx;
+                self.bytecodes(pc as usize);
+            } else if let Some((list, ctx, block)) = self.body.landing_work.pop() {
+                self.body.ctx = ctx;
+                self.landing_body(list, block);
+            } else {
+                break;
+            }
         }
     }
 
     /// Loads the slots at `frame` into variables.
     fn take_over(&mut self, frame: Value, state: &[u8], this_written: bool) {
-        let locals = self.m.max_locals as usize;
+        let locals = self.body.m.max_locals as usize;
         for (i, &c) in state.iter().enumerate() {
             let t = match c {
                 crate::flow::INT => Ty::I,
@@ -287,9 +349,9 @@ impl Tr<'_> {
                 self.b.declare_value_needs_stack_map(v);
             }
             if i >= locals {
-                self.stack.push((v, t));
-            } else if i == 0 && !self.m.is_static() && !this_written {
-                self.this = Some(v);
+                self.body.stack.push((v, t));
+            } else if i == 0 && !self.body.m.is_static() && !this_written {
+                self.body.this = Some(v);
             } else {
                 self.set_local(i as u16, t, v);
             }
@@ -298,6 +360,15 @@ impl Tr<'_> {
 
     // --------------------------------------------------------- plumbing
 
+    /// What `pc` of the current body is called in stack maps and traces.
+    fn position(&self, pc: usize) -> u32 {
+        position(self.body.scope, pc as u32)
+    }
+    /// The code that follows belongs to the bytecode at `pc`.
+    fn at(&mut self, pc: usize) {
+        let p = self.position(pc);
+        self.b.set_srcloc(loc(p));
+    }
     fn cold_block(&mut self) -> Block {
         let b = self.b.create_block();
         self.b.set_cold_block(b);
@@ -338,72 +409,70 @@ impl Tr<'_> {
         })
     }
     fn set_local(&mut self, i: u16, t: Ty, v: Value) {
-        if let Some(l) = &mut self.inlined {
+        if let Some(l) = &mut self.body.values {
             l[i as usize] = Some(v);
             return;
         }
         if t != Ty::Ret {
-            let x = Self::var(&mut self.locals, &mut self.b, i, t);
+            let x = Self::var(&mut self.body.locals, &mut self.b, i, t);
             self.b.def_var(x, v);
         }
     }
     fn local(&mut self, i: u16, t: Ty) -> Value {
-        if let Some(l) = &self.inlined {
+        if let (0, Ty::L, Some(v)) = (i, t, self.body.this) {
+            return v;
+        }
+        if let Some(l) = &self.body.values {
             return l[i as usize].expect("local without a value");
         }
-        if i == 0 && t == Ty::L {
-            if let Some(v) = self.this {
-                return v;
-            }
-        }
-        let x = Self::var(&mut self.locals, &mut self.b, i, t);
+        let x = Self::var(&mut self.body.locals, &mut self.b, i, t);
         self.b.use_var(x)
     }
 
     fn push(&mut self, t: Ty, v: Value) {
-        self.stack.push((v, t));
+        self.body.stack.push((v, t));
     }
     /// Push a reference that is a new value (loaded or returned).
     fn push_ref(&mut self, v: Value) {
         self.b.declare_value_needs_stack_map(v);
-        self.stack.push((v, Ty::L));
+        self.body.stack.push((v, Ty::L));
     }
     fn pop(&mut self) -> Value {
-        self.stack.pop().expect("operand stack underflow").0
+        self.body.stack.pop().expect("operand stack underflow").0
     }
 
     // --------------------------------------------------------- control flow
 
     fn block_at(&mut self, pc: u32, ctx: Ctx) -> Block {
-        if let Some(i) = self.blocks.get(&(pc, ctx)) {
+        if let Some(i) = self.body.blocks.get(&(pc, ctx)) {
             return i.block;
         }
         let block = self.b.create_block();
-        self.blocks.insert((pc, ctx), BlockInfo { block, stack: None, done: false });
+        self.body.blocks.insert((pc, ctx), BlockInfo { block, stack: None, done: false });
         block
     }
 
     /// The block at `pc`, to be reached with the current operand stack
     /// (which must have been flushed).
     fn target(&mut self, pc: u32) -> Block {
-        let ctx = self.ctx;
+        let ctx = self.body.ctx;
         self.target_in(pc, ctx)
     }
     fn target_in(&mut self, pc: u32, ctx: Ctx) -> Block {
         let block = self.block_at(pc, ctx);
-        let i = self.blocks.get_mut(&(pc, ctx)).unwrap();
+        let i = self.body.blocks.get_mut(&(pc, ctx)).unwrap();
         if i.stack.is_none() {
-            i.stack = Some(self.stack.iter().map(|s| s.1).collect());
-            self.work.insert((ctx, pc));
+            i.stack = Some(self.body.stack.iter().map(|s| s.1).collect());
+            self.body.work.insert((ctx, pc));
         }
         block
     }
     /// Store the operand stack in its variables, before leaving the block.
     fn flush(&mut self) {
-        for i in 0..self.stack.len() {
-            let (v, t) = self.stack[i];
+        for i in 0..self.body.stack.len() {
+            let (v, t) = self.body.stack[i];
             if t != Ty::Ret {
-                let x = Self::var(&mut self.stack_vars, &mut self.b, i as u16, t);
+                let x = Self::var(&mut self.body.stack_vars, &mut self.b, i as u16, t);
                 self.b.def_var(x, v);
             }
         }
@@ -436,44 +505,53 @@ impl Tr<'_> {
 
     /// Where to go with an exception pending at `pc`.
     fn landing(&mut self, pc: usize) -> Block {
-        let p = pc as u16;
-        let list: Vec<u16> = (0..self.m.handlers.len() as u16)
-            .filter(|&i| {
-                let h = &self.m.handlers[i as usize];
-                h.start <= p && p < h.end
-            })
-            .collect();
+        self.landing_in(self.outer.len(), pc)
+    }
+    /// The same for `pc` of the body at `depth`.
+    fn landing_in(&mut self, depth: usize, pc: usize) -> Block {
+        let body = self.outer.get_mut(depth).unwrap_or(&mut self.body);
+        let list = body.handlers(pc);
         if list.is_empty() {
-            if self.exit.is_none() {
-                self.exit = Some(self.cold_block());
-            }
-            return self.exit.unwrap();
+            return self.uncaught(depth);
         }
-        let key = (list, self.ctx);
-        if let Some(&b) = self.landings.get(&key) {
+        let key = (list, body.ctx);
+        if let Some(&b) = body.landings.get(&key) {
             return b;
         }
-        let b = self.cold_block();
-        self.landing_work.push((key.0.clone(), key.1, b));
-        self.landings.insert(key, b);
+        let b = self.b.create_block();
+        self.b.set_cold_block(b);
+        body.landing_work.push((key.0.clone(), key.1, b));
+        body.landings.insert(key, b);
         b
+    }
+    /// Where exceptions go that the body at `depth` does not handle.
+    fn uncaught(&mut self, depth: usize) -> Block {
+        if depth > 0 {
+            let call = self.outer.get(depth).unwrap_or(&self.body).call_pc;
+            return self.landing_in(depth - 1, call);
+        }
+        if self.exit.is_none() {
+            self.exit = Some(self.cold_block());
+        }
+        self.exit.unwrap()
     }
     fn landing_body(&mut self, list: Vec<u16>, block: Block) {
         self.b.switch_to_block(block);
         let n = list.len();
-        let handlers: Vec<u32> = list.iter().map(|&i| self.m.handlers[i as usize].handler as u32).collect();
-        let catch_all = self.m.handlers[list[0] as usize].catch_type == 0;
+        let handlers: Vec<u32> = list.iter().map(|&i| self.body.m.handlers[i as usize].handler as u32).collect();
+        self.at(handlers[0] as usize);
+        let catch_all = self.body.m.handlers[list[0] as usize].catch_type == 0;
         let index = if catch_all {
             None
         } else {
             let list = arena::alloc_slice(list);
-            let a = [self.m.0 as i64, list.as_ptr() as i64, n as i64];
+            let a = [self.body.m.0 as i64, list.as_ptr() as i64, n as i64];
             let a = a.map(|v| self.b.ins().iconst(ty::I32, v));
             self.helper(H::FindHandler, &a)
         };
         let exc = self.thread_load(ty::I32, offset_of!(Thread, exception));
         self.b.declare_value_needs_stack_map(exc);
-        self.stack = vec![(exc, Ty::L)];
+        self.body.stack = vec![(exc, Ty::L)];
         self.flush();
         for (i, &h) in handlers.iter().enumerate() {
             let hit = self.b.create_block();
@@ -498,15 +576,8 @@ impl Tr<'_> {
                 return;
             }
         }
-        self.stack.clear();
-        let out = match self.exit {
-            Some(e) => e,
-            None => {
-                let e = self.cold_block();
-                self.exit = Some(e);
-                e
-            }
-        };
+        self.body.stack.clear();
+        let out = self.uncaught(self.outer.len());
         self.b.ins().jump(out, &NO_ARGS);
     }
     /// After a call at `pc`: leave if it threw.
@@ -541,7 +612,7 @@ impl Tr<'_> {
     }
     fn trap_body(&mut self, kind: Trap, out: Block, b: Block) {
         self.b.switch_to_block(b);
-        self.b.set_srcloc(loc(crate::stack::PC_IN_THREAD));
+        self.b.set_srcloc(loc(PC_IN_THREAD));
         let args = self.b.block_params(b).to_vec();
         self.helper(
             match kind {
@@ -554,12 +625,13 @@ impl Tr<'_> {
         self.b.ins().jump(out, &NO_ARGS);
     }
     fn null_check(&mut self, r: Value, pc: usize) {
-        if Some(r) == self.this || !self.nonnull.insert(r) {
+        if Some(r) == self.body.this || !self.nonnull.insert(r) {
             return;
         }
         let out = self.trap(Trap::Npe, pc);
         let ok = self.b.create_block();
-        let p = self.b.ins().iconst(ty::I32, pc as i64);
+        let p = self.position(pc);
+        let p = self.b.ins().iconst(ty::I32, p as i64);
         self.b.ins().brif(r, ok, &NO_ARGS, out, &[BlockArg::Value(p)]);
         self.b.switch_to_block(ok);
     }
@@ -610,7 +682,8 @@ impl Tr<'_> {
         let c = self.b.ins().icmp(IntCC::UnsignedLessThan, i, len);
         let out = self.trap(Trap::Index, pc);
         let ok = self.b.create_block();
-        let p = self.b.ins().iconst(ty::I32, pc as i64);
+        let p = self.position(pc);
+        let p = self.b.ins().iconst(ty::I32, p as i64);
         self.b.ins().brif(c, ok, &NO_ARGS, out, &[BlockArg::Value(p), BlockArg::Value(i)]);
         self.b.switch_to_block(ok);
         let i = self.b.ins().uextend(ty::I64, i);
@@ -677,7 +750,7 @@ impl Tr<'_> {
     }
 
     fn get_put(&mut self, op: u8, cp: u16, pc: usize) {
-        let k = self.k;
+        let k = self.body.k;
         let is_static = op <= 0xb3;
         let is_get = op & 1 == 0;
         let f = peek_field(k, cp).filter(|f| f.is_static() == is_static);
@@ -817,14 +890,14 @@ impl Tr<'_> {
         self.b.ins().brif(c, yes, yes_args, slow, &NO_ARGS);
     }
     fn check_cast(&mut self, cp: u16, pc: usize) {
-        let r = self.stack.last().unwrap().0;
+        let r = self.body.stack.last().unwrap().0;
         if self.consts.contains_key(&r) {
             return;
         }
         let (test, ok) = (self.b.create_block(), self.b.create_block());
         self.b.ins().brif(r, test, &NO_ARGS, ok, &NO_ARGS);
         self.b.switch_to_block(test);
-        match peek_class(self.k, cp) {
+        match peek_class(self.body.k, cp) {
             Some(k) => {
                 let slow = self.cold_block();
                 self.type_test(r, k, ok, slow, &NO_ARGS);
@@ -833,7 +906,7 @@ impl Tr<'_> {
                 self.helper(H::CheckCast, &[r, kv]);
             }
             None => {
-                let kv = self.site_value(site(self.k, cp, 0), H::ClassOf, pc);
+                let kv = self.site_value(site(self.body.k, cp, 0), H::ClassOf, pc);
                 self.helper(H::CheckCast, &[r, kv]);
             }
         }
@@ -848,7 +921,7 @@ impl Tr<'_> {
         let zero = self.b.ins().iconst(ty::I32, 0);
         self.b.ins().brif(r, test, &NO_ARGS, done, &[BlockArg::Value(zero)]);
         self.b.switch_to_block(test);
-        match peek_class(self.k, cp) {
+        match peek_class(self.body.k, cp) {
             Some(k) => {
                 let one = self.b.ins().iconst(ty::I32, 1);
                 if k.shape == Shape::Array || k.is_interface() || k.depth as usize >= DISPLAY {
@@ -867,7 +940,7 @@ impl Tr<'_> {
                 }
             }
             None => {
-                let kv = self.site_value(site(self.k, cp, 0), H::ClassOf, pc);
+                let kv = self.site_value(site(self.body.k, cp, 0), H::ClassOf, pc);
                 let v = self.helper(H::InstanceOf, &[r, kv]).unwrap();
                 self.b.ins().jump(done, &[BlockArg::Value(v)]);
             }
@@ -879,16 +952,16 @@ impl Tr<'_> {
     // --------------------------------------------------------- calls
 
     fn invoke(&mut self, op: u8, cp: u16, pc: usize) {
-        let k = self.k;
+        let k = self.body.k;
         let desc = member_info(k, cp).2.get();
         let mut types: Vec<Ty> = vec![];
         if op != 0xb8 {
             types.push(Ty::L);
         }
         types.extend(param_kinds(desc).map(Ty::of));
-        debug_assert!(self.stack.len() >= types.len(), "stack underflow at {pc} (opcode {op:#x}) in {}: {} with {:?}; code {:x?}", *self.m, Show(desc), self.stack, self.code);
-        let at = self.stack.len() - types.len();
-        let args: Vec<Value> = self.stack.drain(at..).map(|s| s.0).collect();
+        debug_assert!(self.body.stack.len() >= types.len(), "stack underflow at {pc} (opcode {op:#x}) in {}: {} with {:?}; code {:x?}", *self.body.m, Show(desc), self.body.stack, self.body.code);
+        let at = self.body.stack.len() - types.len();
+        let args: Vec<Value> = self.body.stack.drain(at..).map(|s| s.0).collect();
         let ret = ret_kind(desc);
         let m = peek_method(k, cp).filter(|m| m.is_static() == (op == 0xb8));
         if op == 0xb8 {
@@ -966,12 +1039,12 @@ impl Tr<'_> {
     }
 
     /// Puts the callee's code in place of a call of `m`, if that is known
-    /// and simple enough.
+    /// and worth it.
     fn try_inline(&mut self, op: u8, m: Option<M>, args: &[Value], pc: usize) -> bool {
         let Some(mut m) = m else { return false };
         let mut certain = true;
         match op {
-            0xb7 => m = rt::special_target(self.k, m),
+            0xb7 => m = rt::special_target(self.body.k, m),
             0xb6 if !inline::is_final(m) => {
                 if m.vtable_index == NO_VTABLE || m.overridden {
                     return false;
@@ -981,38 +1054,28 @@ impl Tr<'_> {
             0xb6 | 0xb8 => {}
             _ => return false,
         }
-        // Static getters, as javac makes for inner classes, need an
-        // argument that is not null; the real one throws otherwise.
-        let mut check_null = false;
-        if op != 0xb8 {
-            if !inline::is_leaf(m, true) {
-                return false;
-            }
-            self.null_check(args[0], pc);
-        } else if !inline::is_leaf(m, false) {
-            if !m.desc.get().starts_with(b"(L") || !inline::is_leaf(m, true) {
-                return false;
-            }
-            check_null = Some(args[0]) != self.this && self.nonnull.insert(args[0]);
-            certain = !check_null;
+        let depth = self.outer.len() + 1;
+        let recursive = m == self.body.m || self.outer.iter().any(|b| b.m == m);
+        if recursive || self.scopes.len() + 1 >= MAX_SCOPES || !inline::is_worth(m, depth, self.inlined) {
+            return false;
         }
+        if op != 0xb8 {
+            self.null_check(args[0], pc);
+        }
+        self.inlined += m.code.len();
         vm().jit.stats.inlined += 1;
         if certain {
-            if let Some(v) = self.inline_body(m, args) {
+            if let Some(v) = self.inline_body(m, args, pc) {
                 self.push(Ty::of(m.ret), v);
             }
             return true;
         }
+        // A class loaded later may override it: compare with the receiver's
+        // vtable entry.
         vm().jit.stats.guarded += 1;
-        let (actual, same) = if check_null {
-            (self.b.ins().iconst(ty::I32, m.0 as i64), args[0])
-        } else {
-            // A class loaded later may override it: compare with the
-            // receiver's vtable entry.
-            let rk = self.klass_of(args[0]);
-            let actual = self.field32(rk, VTABLE + 4 * m.vtable_index as usize);
-            (actual, self.b.ins().icmp_imm_s(IntCC::Equal, actual, m.0 as i32 as i64))
-        };
+        let rk = self.klass_of(args[0]);
+        let actual = self.field32(rk, VTABLE + 4 * m.vtable_index as usize);
+        let same = self.b.ins().icmp_imm_s(IntCC::Equal, actual, m.0 as i32 as i64);
         let (fast, slow, done) = (self.b.create_block(), self.cold_block(), self.b.create_block());
         let t = Ty::of(m.ret);
         let r = (m.ret != Kind::Void).then(|| self.b.append_block_param(done, t.ir()));
@@ -1025,7 +1088,9 @@ impl Tr<'_> {
         self.b.ins().jump(done, v.as_slice());
 
         self.b.switch_to_block(fast);
-        let v = self.inline_body(m, args).map(BlockArg::Value);
+        let known = self.nonnull.clone();
+        let v = self.inline_body(m, args, pc).map(BlockArg::Value);
+        self.nonnull = known;
         self.b.ins().jump(done, v.as_slice());
 
         self.b.switch_to_block(done);
@@ -1034,32 +1099,60 @@ impl Tr<'_> {
         }
         true
     }
-    /// The code of `m`, for which `inline::is_leaf` holds. Its instructions
-    /// keep the location of the call.
-    fn inline_body(&mut self, m: M, args: &[Value]) -> Option<Value> {
-        let mut locals = vec![None; m.max_locals as usize + 1];
-        let mut i = 0;
-        for (&v, t) in args.iter().zip(arg_types(m)) {
-            locals[i] = Some(v);
-            i += 1 + t.wide() as usize;
+    /// The code of `m`, called at `pc` with `args`; continues where it
+    /// returns.
+    fn inline_body(&mut self, m: M, args: &[Value], pc: usize) -> Option<Value> {
+        let o = Outline::of(m);
+        self.scopes.push(Scope { method: m, call: self.position(pc) });
+        let mut body = Body::new(m, o.leaders);
+        body.scope = self.scopes.len() as u32;
+        body.call_pc = pc;
+        if !o.branches {
+            body.values = Some(vec![None; m.max_locals as usize + 1]);
         }
-        let code: &'static [u8] = &m.get().code;
-        let k = std::mem::replace(&mut self.k, m.klass);
-        let outer = std::mem::replace(&mut self.code, code);
-        let locals = self.inlined.replace(locals);
-        let stack = std::mem::take(&mut self.stack);
+        self.outer.push(std::mem::replace(&mut self.body, body));
+        let mut i = 0;
+        for (n, (&v, t)) in args.iter().zip(arg_types(m)).enumerate() {
+            if n == 0 && !m.is_static() && !o.this_written {
+                self.body.this = Some(v);
+            } else {
+                self.set_local(i, t, v);
+            }
+            i += 1 + t.wide() as u16;
+        }
+        let v = if o.branches { self.inline_blocks() } else { self.inline_line() };
+        self.body = self.outer.pop().unwrap();
+        self.at(pc);
+        v
+    }
+    /// The current body, which has no branches.
+    fn inline_line(&mut self) -> Option<Value> {
+        let code = self.body.code;
         let mut pc = 0;
         while !(0xac..=0xb1).contains(&code[pc]) {
             let next = pc + instr_len(code, pc);
+            self.at(pc);
             self.instruction(code[pc], pc, next);
             pc = next;
         }
-        let v = if code[pc] == 0xb1 { None } else { Some(self.pop()) };
-        self.stack = stack;
-        self.inlined = locals;
-        self.code = outer;
-        self.k = k;
-        v
+        if code[pc] == 0xb1 { None } else { Some(self.pop()) }
+    }
+    fn inline_blocks(&mut self) -> Option<Value> {
+        let done = self.b.create_block();
+        let ret = self.body.m.ret;
+        let r = (ret != Kind::Void).then(|| self.b.append_block_param(done, Ty::of(ret).ir()));
+        if let (Kind::Ref, Some(r)) = (ret, r) {
+            self.b.declare_value_needs_stack_map(r);
+        }
+        self.body.done = Some(done);
+        // What the caller knows holds in every block.
+        let known = std::mem::take(&mut self.nonnull);
+        self.body.nonnull = known;
+        self.goto(0);
+        self.blocks();
+        self.nonnull = std::mem::take(&mut self.body.nonnull);
+        self.b.switch_to_block(done);
+        r
     }
 
     /// Static methods that are a machine instruction or two.
@@ -1079,13 +1172,13 @@ impl Tr<'_> {
     /// The function object's class implements the interface; its fields are
     /// the captured values, laid out from the call site's descriptor.
     fn invoke_dynamic(&mut self, cp: u16, pc: usize) {
-        let k = self.k;
+        let k = self.body.k;
         let kinds = crate::indy::captures(k, cp);
         let (offsets, size) = crate::indy::layout(&kinds);
-        let at = self.stack.len() - kinds.len();
+        let at = self.body.stack.len() - kinds.len();
         let s = site(k, cp, 0);
         let kv = self.site_value(s, H::Indy, pc);
-        let args: Vec<Value> = self.stack.drain(at..).map(|s| s.0).collect();
+        let args: Vec<Value> = self.body.stack.drain(at..).map(|s| s.0).collect();
         let size = self.b.ins().iconst(ty::I32, size as i64);
         let r = self.allocate(kv, size, pc, None, |s| s.helper(H::New, &[kv]).unwrap());
         let a = self.addr(r);
@@ -1098,8 +1191,8 @@ impl Tr<'_> {
     // --------------------------------------------------------- the bytecodes
 
     fn bytecodes(&mut self, start: usize) {
-        let ctx = self.ctx;
-        let info = self.blocks.get_mut(&(start as u32, ctx)).unwrap();
+        let ctx = self.body.ctx;
+        let info = self.body.blocks.get_mut(&(start as u32, ctx)).unwrap();
         if info.done {
             return;
         }
@@ -1107,28 +1200,27 @@ impl Tr<'_> {
         let block = info.block;
         let types = info.stack.clone().unwrap();
         self.b.switch_to_block(block);
-        self.nonnull.clear();
-        self.consts.clear();
-        self.stack.clear();
+        self.nonnull.clone_from(&self.body.nonnull);
+        self.body.stack.clear();
         for (i, t) in types.into_iter().enumerate() {
             let v = if t == Ty::Ret {
                 self.t
             } else {
-                let x = Self::var(&mut self.stack_vars, &mut self.b, i as u16, t);
+                let x = Self::var(&mut self.body.stack_vars, &mut self.b, i as u16, t);
                 self.b.use_var(x)
             };
-            self.stack.push((v, t));
+            self.body.stack.push((v, t));
         }
-        let code = self.code;
+        let code = self.body.code;
         let mut pc = start;
         loop {
-            self.b.set_srcloc(loc(pc as u32));
+            self.at(pc);
             let next = pc + instr_len(code, pc);
             if self.instruction(code[pc], pc, next) {
                 return;
             }
             pc = next;
-            if self.leaders[pc] {
+            if self.body.leaders[pc] {
                 self.goto(pc);
                 return;
             }
@@ -1140,7 +1232,7 @@ impl Tr<'_> {
         self.push(t, v);
     }
     fn store_local(&mut self, i: u16) {
-        let (v, t) = self.stack.pop().unwrap();
+        let (v, t) = self.body.stack.pop().unwrap();
         self.set_local(i, t, v);
     }
     fn binary(&mut self, t: Ty, f: impl FnOnce(&mut Self, Value, Value) -> Value) {
@@ -1162,7 +1254,8 @@ impl Tr<'_> {
         if !known.is_some_and(|c| c != 0) {
             let out = self.trap(Trap::Arith, pc);
             let ok = self.b.create_block();
-            let p = self.b.ins().iconst(ty::I32, pc as i64);
+            let p = self.position(pc);
+        let p = self.b.ins().iconst(ty::I32, p as i64);
             self.b.ins().brif(y, ok, &NO_ARGS, out, &[BlockArg::Value(p)]);
             self.b.switch_to_block(ok);
         }
@@ -1191,9 +1284,9 @@ impl Tr<'_> {
     fn compare(&mut self, op: u8, pc: usize, next: usize) -> Option<(usize, bool)> {
         let y = self.pop();
         let x = self.pop();
-        let nop = self.code.get(next).copied().unwrap_or(0);
-        if !self.leaders[next] && (0x99..=0x9e).contains(&nop) {
-            let to = (next as i32 + i16_at(self.code, next + 1)) as usize;
+        let nop = self.body.code.get(next).copied().unwrap_or(0);
+        if !self.body.leaders[next] && (0x99..=0x9e).contains(&nop) {
+            let to = (next as i32 + i16_at(self.body.code, next + 1)) as usize;
             let c = if op == 0x94 {
                 self.b.ins().icmp(int_cc(nop - 0x99), x, y)
             } else {
@@ -1230,8 +1323,13 @@ impl Tr<'_> {
     }
 
     fn method_return(&mut self, v: Option<Value>) {
+        if let Some(done) = self.body.done {
+            let v = v.map(BlockArg::Value);
+            self.b.ins().jump(done, v.as_slice());
+            return;
+        }
         if let Some(l) = self.lock {
-            if let (Some(v), Kind::Ref) = (v, self.m.ret) {
+            if let (Some(v), Kind::Ref) = (v, self.body.m.ret) {
                 self.b.declare_value_needs_stack_map(v);
             }
             let l = self.b.use_var(l);
@@ -1241,7 +1339,7 @@ impl Tr<'_> {
     }
 
     fn constant(&mut self, cp: u16, pc: usize) {
-        let k = self.k;
+        let k = self.body.k;
         match k.cp.tag(cp) {
             tag::INTEGER => {
                 let v = self.iconst(k.cp.data(cp) as i32 as i64);
@@ -1283,8 +1381,8 @@ impl Tr<'_> {
     /// Returns true if the instruction ended the block.
     fn instruction(&mut self, op: u8, pc: usize, next: usize) -> bool {
         use Ty::*;
-        let code = self.code;
-        let to16 = |s: &Self| (pc as i32 + i16_at(s.code, pc + 1)) as usize;
+        let code = self.body.code;
+        let to16 = |s: &Self| (pc as i32 + i16_at(s.body.code, pc + 1)) as usize;
         match op {
             0x00 => {}
             0x01 => {
@@ -1438,12 +1536,12 @@ impl Tr<'_> {
             }
             0xa8 | 0xc9 => {
                 let to = if op == 0xa8 { to16(self) } else { (pc as i32 + i32_at(code, pc + 1)) as usize };
-                let key = (self.ctx, next as u32);
-                let ctx = match self.ctxs[1..].iter().position(|&c| c == key) {
+                let key = (self.body.ctx, next as u32);
+                let ctx = match self.body.ctxs[1..].iter().position(|&c| c == key) {
                     Some(i) => i + 1,
                     None => {
-                        self.ctxs.push(key);
-                        self.ctxs.len() - 1
+                        self.body.ctxs.push(key);
+                        self.body.ctxs.len() - 1
                     }
                 };
                 self.push(Ret, self.t);
@@ -1502,13 +1600,13 @@ impl Tr<'_> {
             0xba => self.invoke_dynamic(u16_at(code, pc + 1), pc),
             0xbb => {
                 let cp = u16_at(code, pc + 1);
-                match peek_class(self.k, cp) {
+                match peek_class(self.body.k, cp) {
                     Some(k) if k.state == State::Initialized && k.flags.0 & 0x600 == 0 && k.object_bytes < 4096 => {
                         let v = self.new_object(k, pc);
                         self.push(L, v);
                     }
                     _ => {
-                        let s = self.b.ins().iconst(ty::I32, site(self.k, cp, 0).0 as i64);
+                        let s = self.b.ins().iconst(ty::I32, site(self.body.k, cp, 0).0 as i64);
                         let v = self.helper(H::NewSite, &[s]).unwrap();
                         self.check_nonzero(v, pc);
                         self.nonnull.insert(v);
@@ -1519,10 +1617,10 @@ impl Tr<'_> {
             0xbc => self.new_array(prim_array_class(Kind::from_atype(code[pc + 1])), pc),
             0xbd => {
                 let cp = u16_at(code, pc + 1);
-                match peek_class(self.k, cp) {
+                match peek_class(self.body.k, cp) {
                     Some(k) => self.new_array(array_class_of(k), pc),
                     None => {
-                        let k = self.site_value(site(self.k, cp, rt::ARRAY_OF), H::ClassOf, pc);
+                        let k = self.site_value(site(self.body.k, cp, rt::ARRAY_OF), H::ClassOf, pc);
                         let len = self.pop();
                         let v = self.helper(H::NewArray, &[k, len]).unwrap();
                         self.check_nonzero(v, pc);
@@ -1566,9 +1664,9 @@ impl Tr<'_> {
             0xc5 => {
                 let cp = u16_at(code, pc + 1);
                 let n = code[pc + 3] as usize;
-                let k = match peek_class(self.k, cp) {
+                let k = match peek_class(self.body.k, cp) {
                     Some(k) => self.b.ins().iconst(ty::I32, k.0 as i64),
-                    None => self.site_value(site(self.k, cp, 0), H::ClassOf, pc),
+                    None => self.site_value(site(self.body.k, cp, 0), H::ClassOf, pc),
                 };
                 let slot = self.b.create_sized_stack_slot(ir::StackSlotData::new(ir::StackSlotKind::ExplicitSlot, 4 * n as u32, 2));
                 for i in (0..n).rev() {
@@ -1582,7 +1680,7 @@ impl Tr<'_> {
                 self.push_ref(v);
             }
             _ => {
-                let m = self.b.ins().iconst(ty::I32, self.m.0 as i64);
+                let m = self.b.ins().iconst(ty::I32, self.body.m.0 as i64);
                 self.helper(H::VerifyError, &[m]);
                 let out = self.landing(pc);
                 self.b.ins().jump(out, &NO_ARGS);
@@ -1593,7 +1691,7 @@ impl Tr<'_> {
     }
 
     fn subroutine_return(&mut self) {
-        let (outer, ret) = self.ctxs[self.ctx as usize];
+        let (outer, ret) = self.body.ctxs[self.body.ctx as usize];
         self.flush();
         let b = self.target_in(ret, outer);
         self.b.ins().jump(b, &NO_ARGS);
@@ -1607,7 +1705,7 @@ impl Tr<'_> {
     /// pop, dup and swap variants. Long and double count as two entries in
     /// the instructions' definitions, but are one here.
     fn stack_op(&mut self, op: u8) {
-        let s = &mut self.stack;
+        let s = &mut self.body.stack;
         let n = s.len();
         let wide = |s: &Vec<(Value, Ty)>, i: usize| s[s.len() - i].1.wide();
         match op {

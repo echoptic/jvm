@@ -11,7 +11,7 @@
 use crate::arena;
 use crate::interp::Tier;
 use crate::rt;
-use crate::stack::{Blob, Site};
+use crate::stack::{Blob, Scope, Site};
 use crate::types::*;
 use crate::vm::*;
 use cranelift_codegen::Context;
@@ -272,7 +272,7 @@ pub fn java_sig(args: &[Ty], ret: Kind) -> ir::Signature {
 // ------------------------------------------------------------- compiling
 
 /// Builds a function with `build` and installs its code.
-fn generate(sig: ir::Signature, method: Option<M>, build: impl FnOnce(FunctionBuilder)) -> usize {
+fn generate(sig: ir::Signature, method: Option<M>, build: impl FnOnce(FunctionBuilder) -> Vec<Scope>) -> usize {
     let j = &mut vm().jit;
     let mut c = j.ctx.take().expect("compilation is not reentrant");
     let (ctx, fctx) = &mut *c;
@@ -280,7 +280,7 @@ fn generate(sig: ir::Signature, method: Option<M>, build: impl FnOnce(FunctionBu
     ctx.func.name = UserFuncName::user(0, 0);
     ctx.func.signature = sig;
     let t0 = Instant::now();
-    build(FunctionBuilder::new(&mut ctx.func, fctx));
+    let scopes = build(FunctionBuilder::new(&mut ctx.func, fctx));
     let t1 = Instant::now();
     if j.log && std::env::var("JVM_LOGJIT").is_ok_and(|v| method.is_some_and(|m| m.to_string().contains(&v)) && v.len() > 1) {
         eprintln!("{}\n{}", *method.unwrap(), ctx.func.display());
@@ -317,7 +317,7 @@ fn generate(sig: ir::Signature, method: Option<M>, build: impl FnOnce(FunctionBu
             while li < locs.len() && locs[li].end <= last {
                 li += 1;
             }
-            let pc = locs.get(li).filter(|l| l.start <= last).map_or(0, |l| l.loc.as_abs().bits().saturating_sub(1));
+            let at = locs.get(li).filter(|l| l.start <= last).map_or(0, |l| l.loc.as_abs().bits().saturating_sub(1));
             let first = slots.len() as u32;
             while maps.peek().is_some_and(|m| m.0 < s.ret_addr) {
                 maps.next();
@@ -325,11 +325,11 @@ fn generate(sig: ir::Signature, method: Option<M>, build: impl FnOnce(FunctionBu
             if maps.peek().is_some_and(|m| m.0 == s.ret_addr) {
                 slots.extend(maps.next().unwrap().2.entries().map(|(_, off)| off));
             }
-            Site { ret: s.ret_addr, pc, first, count: slots.len() as u32 - first }
+            Site { ret: s.ret_addr, at, first, count: slots.len() as u32 - first }
         })
         .collect();
     let len = code.len() as u32;
-    j.blobs.push(Blob { start: at, len, frame, method, sites: sites.into(), slots: slots.into() });
+    j.blobs.push(Blob { start: at, len, frame, method, scopes: scopes.into(), sites: sites.into(), slots: slots.into() });
     if let (Some(f), Some(m)) = (&mut j.perf_map, method) {
         use std::io::Write;
         let _ = writeln!(f, "{at:x} {len:x} {}", *m);
@@ -347,9 +347,9 @@ fn generate(sig: ir::Signature, method: Option<M>, build: impl FnOnce(FunctionBu
     at
 }
 
-/// The source location of bytecode index `pc`.
-pub fn loc(pc: u32) -> SourceLoc {
-    SourceLoc::new(pc + 1)
+/// The source location of `stack::position` `at`.
+pub fn loc(at: u32) -> SourceLoc {
+    SourceLoc::new(at + 1)
 }
 
 pub fn compile(mut m: M) {
@@ -357,7 +357,10 @@ pub fn compile(mut m: M) {
     let sig = java_sig(&args, m.ret);
     vm().jit.stats.bytecodes += m.code.len();
     let at = if m.poly != Poly::None {
-        generate(sig, Some(m), |b| poly_body(b, m, &args))
+        generate(sig, Some(m), |b| {
+            poly_body(b, m, &args);
+            vec![]
+        })
     } else if m.flags.is_abstract() {
         generate(sig, Some(m), |mut b| {
             let (t, _) = start(&mut b);
@@ -366,9 +369,13 @@ pub fn compile(mut m: M) {
             zero_return(&mut b, m.ret);
             b.seal_all_blocks();
             finalize(b);
+            vec![]
         })
     } else if m.native.is_some() || m.flags.is_native() {
-        generate(sig, Some(m), |b| native_body(b, m, &args))
+        generate(sig, Some(m), |b| {
+            native_body(b, m, &args);
+            vec![]
+        })
     } else {
         generate(sig, Some(m), |b| crate::translate::translate(b, m, &args, None))
     };
