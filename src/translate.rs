@@ -17,6 +17,7 @@ use crate::heap::{DATA, LENGTH};
 use crate::inline::{self, Guard};
 use crate::jit::{MEM, Ty, arg_types, call_helper, finalize, java_sig, loc, zero_return};
 use crate::rt::{self, H, HEADER_KLASS, S, site};
+use crate::spill::Refs;
 use crate::stack::{PC_IN_THREAD, Scope, position};
 use crate::types::*;
 use crate::vm::*;
@@ -115,6 +116,7 @@ impl Body {
 
 struct Tr<'a> {
     b: FunctionBuilder<'a>,
+    refs: &'a mut Refs,
     t: Value,
     body: Body,
     /// The bodies around `body`, the compiled method first.
@@ -167,10 +169,11 @@ pub fn i32_at(c: &[u8], i: usize) -> i32 {
 pub type Takeover = (usize, crate::flow::State);
 
 /// Returns the calls that were replaced with the callee's code.
-pub fn translate(b: FunctionBuilder, m: M, args: &[Ty], from: Option<Takeover>) -> Vec<Scope> {
+pub fn translate<'a>(b: FunctionBuilder<'a>, refs: &'a mut Refs, m: M, args: &[Ty], from: Option<Takeover>) -> Vec<Scope> {
     let shape = Outline::of(m);
     let mut tr = Tr {
         b,
+        refs,
         t: Value::from_u32(0),
         body: Body::new(m, shape.leaders),
         outer: vec![],
@@ -245,7 +248,7 @@ impl Tr<'_> {
         let m = self.body.m;
         let entry = self.b.create_block();
         self.b.append_block_params_for_function_params(entry);
-        self.b.switch_to_block(entry);
+        self.enter(entry);
         self.at(0);
         self.t = self.b.ins().get_pinned_reg(ty::I64);
         let params = self.b.block_params(entry).to_vec();
@@ -256,7 +259,7 @@ impl Tr<'_> {
         let mut index = 0;
         for (i, (&v, &a)) in params.iter().zip(args).enumerate() {
             if a == Ty::L {
-                self.b.declare_value_needs_stack_map(v);
+                self.refs.values.push(v);
             }
             if i == 0 && !m.is_static() && !this_written {
                 self.body.this = Some(v);
@@ -271,10 +274,10 @@ impl Tr<'_> {
             let low = self.b.ins().icmp(IntCC::UnsignedLessThan, sp, limit);
             let (over, ok) = (self.cold_block(), self.b.create_block());
             self.b.ins().brif(low, over, &NO_ARGS, ok, &NO_ARGS);
-            self.b.switch_to_block(over);
+            self.enter(over);
             self.helper(H::StackOverflow, &[]);
             zero_return(&mut self.b, m.ret);
-            self.b.switch_to_block(ok);
+            self.enter(ok);
         }
         // The interpreter unlocks what it has locked.
         if m.flags.is_synchronized() && from.is_none() {
@@ -289,17 +292,16 @@ impl Tr<'_> {
             } else {
                 params[0]
             };
-            self.b.declare_value_needs_stack_map(obj);
+            self.refs.values.push(obj);
             let v = self.b.declare_var(ty::I32);
-            self.b.declare_var_needs_stack_map(v);
             self.b.def_var(v, obj);
             self.helper(H::MonitorEnter, &[obj]);
             let exc = self.thread_load(ty::I32, offset_of!(Thread, exception));
             let (bad, ok) = (self.cold_block(), self.b.create_block());
             self.b.ins().brif(exc, bad, &NO_ARGS, ok, &NO_ARGS);
-            self.b.switch_to_block(bad);
+            self.enter(bad);
             zero_return(&mut self.b, m.ret);
-            self.b.switch_to_block(ok);
+            self.enter(ok);
             self.lock = Some(v);
         }
         self.goto(from.map_or(0, |f| f.0));
@@ -308,7 +310,7 @@ impl Tr<'_> {
             self.trap_body(kind, out, b);
         }
         if let Some(e) = self.exit {
-            self.b.switch_to_block(e);
+            self.enter(e);
             if let Some(v) = self.lock {
                 let v = self.b.use_var(v);
                 self.helper(H::Unlock, &[v]);
@@ -346,7 +348,7 @@ impl Tr<'_> {
             };
             let v = self.b.ins().load(t.ir(), MEM, frame, 8 * i as i32);
             if t == Ty::L {
-                self.b.declare_value_needs_stack_map(v);
+                self.refs.values.push(v);
             }
             if i >= locals {
                 self.body.stack.push((v, t));
@@ -369,6 +371,12 @@ impl Tr<'_> {
         let p = self.position(pc);
         self.b.set_srcloc(loc(p));
     }
+    /// The code that follows is that of `b`, and all jumps to it exist. Then
+    /// a variable that did not change on the way is still the same value.
+    fn enter(&mut self, b: Block) {
+        self.b.seal_block(b);
+        self.b.switch_to_block(b);
+    }
     fn cold_block(&mut self) -> Block {
         let b = self.b.create_block();
         self.b.set_cold_block(b);
@@ -376,6 +384,9 @@ impl Tr<'_> {
     }
     fn helper(&mut self, h: H, args: &[Value]) -> Option<Value> {
         let c = call_helper(&mut self.b, self.t, h, args);
+        if matches!(h, H::Remember | H::InstanceOf | H::Fmod | H::Fmodf) {
+            self.refs.leaves.push(c);
+        }
         self.b.inst_results(c).first().copied()
     }
     fn thread_load(&mut self, t: ir::Type, off: usize) -> Value {
@@ -401,11 +412,7 @@ impl Tr<'_> {
 
     fn var(map: &mut FxHashMap<(u16, Ty), Variable>, b: &mut FunctionBuilder, i: u16, t: Ty) -> Variable {
         *map.entry((i, t)).or_insert_with(|| {
-            let v = b.declare_var(t.ir());
-            if t == Ty::L {
-                b.declare_var_needs_stack_map(v);
-            }
-            v
+            b.declare_var(t.ir())
         })
     }
     fn set_local(&mut self, i: u16, t: Ty, v: Value) {
@@ -434,7 +441,7 @@ impl Tr<'_> {
     }
     /// Push a reference that is a new value (loaded or returned).
     fn push_ref(&mut self, v: Value) {
-        self.b.declare_value_needs_stack_map(v);
+        self.refs.values.push(v);
         self.body.stack.push((v, Ty::L));
     }
     fn pop(&mut self) -> Value {
@@ -495,10 +502,10 @@ impl Tr<'_> {
         let p = self.thread_load(ty::I32, offset_of!(Thread, pending));
         let (stop, go) = (self.cold_block(), self.b.create_block());
         self.b.ins().brif(p, stop, &NO_ARGS, go, &NO_ARGS);
-        self.b.switch_to_block(stop);
+        self.enter(stop);
         self.helper(H::Safepoint, &[]);
         self.b.ins().jump(go, &NO_ARGS);
-        self.b.switch_to_block(go);
+        self.enter(go);
     }
 
     // --------------------------------------------------------- exceptions
@@ -550,7 +557,7 @@ impl Tr<'_> {
             self.helper(H::FindHandler, &a)
         };
         let exc = self.thread_load(ty::I32, offset_of!(Thread, exception));
-        self.b.declare_value_needs_stack_map(exc);
+        self.refs.values.push(exc);
         self.body.stack = vec![(exc, Ty::L)];
         self.flush();
         for (i, &h) in handlers.iter().enumerate() {
@@ -565,12 +572,12 @@ impl Tr<'_> {
                     self.b.ins().brif(c, hit, &NO_ARGS, next, &NO_ARGS);
                 }
             }
-            self.b.switch_to_block(hit);
+            self.enter(hit);
             let zero = self.b.ins().iconst(ty::I32, 0);
             self.b.ins().store(MEM, zero, self.t, offset_of!(Thread, exception) as i32);
             let target = self.target(h);
             self.b.ins().jump(target, &NO_ARGS);
-            self.b.switch_to_block(next);
+            self.enter(next);
             if index.is_none() {
                 self.b.ins().trap(ir::TrapCode::unwrap_user(1));
                 return;
@@ -586,14 +593,14 @@ impl Tr<'_> {
         let out = self.landing(pc);
         let ok = self.b.create_block();
         self.b.ins().brif(exc, out, &NO_ARGS, ok, &NO_ARGS);
-        self.b.switch_to_block(ok);
+        self.enter(ok);
     }
     /// A helper that reports a throw by returning 0.
     fn check_nonzero(&mut self, v: Value, pc: usize) {
         let out = self.landing(pc);
         let ok = self.b.create_block();
         self.b.ins().brif(v, ok, &NO_ARGS, out, &NO_ARGS);
-        self.b.switch_to_block(ok);
+        self.enter(ok);
     }
     /// The shared block that throws `kind`; its parameters are the pc and
     /// (for `Index`) the index.
@@ -611,7 +618,7 @@ impl Tr<'_> {
         b
     }
     fn trap_body(&mut self, kind: Trap, out: Block, b: Block) {
-        self.b.switch_to_block(b);
+        self.enter(b);
         self.b.set_srcloc(loc(PC_IN_THREAD));
         let args = self.b.block_params(b).to_vec();
         self.helper(
@@ -633,7 +640,7 @@ impl Tr<'_> {
         let p = self.position(pc);
         let p = self.b.ins().iconst(ty::I32, p as i64);
         self.b.ins().brif(r, ok, &NO_ARGS, out, &[BlockArg::Value(p)]);
-        self.b.switch_to_block(ok);
+        self.enter(ok);
     }
 
     // --------------------------------------------------------- heap access
@@ -666,13 +673,13 @@ impl Tr<'_> {
         let old = self.b.ins().icmp(IntCC::UnsignedLessThan, obj, young);
         let (maybe, slow, done) = (self.cold_block(), self.cold_block(), self.b.create_block());
         self.b.ins().brif(old, maybe, &NO_ARGS, done, &NO_ARGS);
-        self.b.switch_to_block(maybe);
+        self.enter(maybe);
         let c = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, v, young);
         self.b.ins().brif(c, slow, &NO_ARGS, done, &NO_ARGS);
-        self.b.switch_to_block(slow);
+        self.enter(slow);
         self.helper(H::Remember, &[obj]);
         self.b.ins().jump(done, &NO_ARGS);
-        self.b.switch_to_block(done);
+        self.enter(done);
     }
     /// Checks and computes the address of an element (without `DATA`).
     fn element(&mut self, arr: Value, i: Value, size: u32, pc: usize) -> Value {
@@ -685,7 +692,7 @@ impl Tr<'_> {
         let p = self.position(pc);
         let p = self.b.ins().iconst(ty::I32, p as i64);
         self.b.ins().brif(c, ok, &NO_ARGS, out, &[BlockArg::Value(p), BlockArg::Value(i)]);
-        self.b.switch_to_block(ok);
+        self.enter(ok);
         let i = self.b.ins().uextend(ty::I64, i);
         let i = if size > 1 { self.b.ins().ishl_imm_u(i, size.trailing_zeros() as i64) } else { i };
         self.b.ins().iadd(a, i)
@@ -706,7 +713,7 @@ impl Tr<'_> {
             // The element type must accept the value.
             let (test, slow, ok) = (self.b.create_block(), self.cold_block(), self.b.create_block());
             self.b.ins().brif(v, test, &NO_ARGS, ok, &NO_ARGS);
-            self.b.switch_to_block(test);
+            self.enter(test);
             let ak = self.klass_of(arr);
             let comp = self.field32(ak, offset_of!(Klass, component));
             let vk = self.klass_of(v);
@@ -714,11 +721,11 @@ impl Tr<'_> {
             let obj = self.b.ins().icmp_imm_s(IntCC::Equal, comp, vm().wk.object.unwrap().0 as i32 as i64);
             let good = self.b.ins().bor(same, obj);
             self.b.ins().brif(good, ok, &NO_ARGS, slow, &NO_ARGS);
-            self.b.switch_to_block(slow);
+            self.enter(slow);
             self.helper(H::StoreCheck, &[arr, v]);
             self.check(pc);
             self.b.ins().jump(ok, &NO_ARGS);
-            self.b.switch_to_block(ok);
+            self.enter(ok);
             // A collection may have moved the array during the call.
             let base = self.addr(arr);
             let i = self.b.ins().uextend(ty::I64, i);
@@ -740,12 +747,12 @@ impl Tr<'_> {
         let (slow, ok) = (self.cold_block(), self.b.create_block());
         let r = self.b.append_block_param(ok, ty::I32);
         self.b.ins().brif(v, ok, &[BlockArg::Value(v)], slow, &NO_ARGS);
-        self.b.switch_to_block(slow);
+        self.enter(slow);
         let sv = self.b.ins().iconst(ty::I32, s.0 as i64);
         let x = self.helper(h, &[sv]).unwrap();
         let out = self.landing(pc);
         self.b.ins().brif(x, ok, &[BlockArg::Value(x)], out, &NO_ARGS);
-        self.b.switch_to_block(ok);
+        self.enter(ok);
         r
     }
 
@@ -816,18 +823,18 @@ impl Tr<'_> {
         let (fast, slow_b, done) = (self.b.create_block(), self.cold_block(), self.b.create_block());
         let r = self.b.append_block_param(done, ty::I32);
         self.b.ins().brif(fits, fast, &NO_ARGS, slow_b, &NO_ARGS);
-        self.b.switch_to_block(slow_b);
+        self.enter(slow_b);
         let x = slow(self);
         let out = self.landing(pc);
         self.b.ins().brif(x, done, &[BlockArg::Value(x)], out, &NO_ARGS);
-        self.b.switch_to_block(fast);
+        self.enter(fast);
         let new_top = self.b.ins().iadd(top, size);
         self.b.ins().store(MEM, new_top, self.t, offset_of!(Thread, top) as i32);
         let a = self.addr(top);
         self.b.ins().store(MEM, k, a, 0);
         self.b.ins().jump(done, &[BlockArg::Value(top)]);
-        self.b.switch_to_block(done);
-        self.b.declare_value_needs_stack_map(r);
+        self.enter(done);
+        self.refs.values.push(r);
         self.nonnull.insert(r);
         r
     }
@@ -850,7 +857,7 @@ impl Tr<'_> {
             Some(_) => {
                 let r = slow(self);
                 self.check_nonzero(r, pc);
-                self.b.declare_value_needs_stack_map(r);
+                self.refs.values.push(r);
                 self.push(Ty::L, r);
                 return;
             }
@@ -896,12 +903,12 @@ impl Tr<'_> {
         }
         let (test, ok) = (self.b.create_block(), self.b.create_block());
         self.b.ins().brif(r, test, &NO_ARGS, ok, &NO_ARGS);
-        self.b.switch_to_block(test);
+        self.enter(test);
         match peek_class(self.body.k, cp) {
             Some(k) => {
                 let slow = self.cold_block();
                 self.type_test(r, k, ok, slow, &NO_ARGS);
-                self.b.switch_to_block(slow);
+                self.enter(slow);
                 let kv = self.b.ins().iconst(ty::I32, k.0 as i64);
                 self.helper(H::CheckCast, &[r, kv]);
             }
@@ -912,7 +919,7 @@ impl Tr<'_> {
         }
         self.check(pc);
         self.b.ins().jump(ok, &NO_ARGS);
-        self.b.switch_to_block(ok);
+        self.enter(ok);
     }
     fn instance_of(&mut self, cp: u16, pc: usize) {
         let r = self.pop();
@@ -920,21 +927,21 @@ impl Tr<'_> {
         let res = self.b.append_block_param(done, ty::I32);
         let zero = self.b.ins().iconst(ty::I32, 0);
         self.b.ins().brif(r, test, &NO_ARGS, done, &[BlockArg::Value(zero)]);
-        self.b.switch_to_block(test);
+        self.enter(test);
         match peek_class(self.body.k, cp) {
             Some(k) => {
                 let one = self.b.ins().iconst(ty::I32, 1);
                 if k.shape == Shape::Array || k.is_interface() || k.depth as usize >= DISPLAY {
                     let slow = self.b.create_block();
                     self.type_test(r, k, done, slow, &[BlockArg::Value(one)]);
-                    self.b.switch_to_block(slow);
+                    self.enter(slow);
                     let kv = self.b.ins().iconst(ty::I32, k.0 as i64);
                     let v = self.helper(H::InstanceOf, &[r, kv]).unwrap();
                     self.b.ins().jump(done, &[BlockArg::Value(v)]);
                 } else {
                     let no = self.b.create_block();
                     self.type_test(r, k, done, no, &[BlockArg::Value(one)]);
-                    self.b.switch_to_block(no);
+                    self.enter(no);
                     let zero = self.b.ins().iconst(ty::I32, 0);
                     self.b.ins().jump(done, &[BlockArg::Value(zero)]);
                 }
@@ -945,7 +952,7 @@ impl Tr<'_> {
                 self.b.ins().jump(done, &[BlockArg::Value(v)]);
             }
         }
-        self.b.switch_to_block(done);
+        self.enter(done);
         self.push(Ty::I, res);
     }
 
@@ -1017,15 +1024,15 @@ impl Tr<'_> {
         let (fast, slow, ok) = (self.b.create_block(), self.cold_block(), self.b.create_block());
         let r = self.b.append_block_param(ok, ty::I32);
         self.b.ins().brif(hit, fast, &NO_ARGS, slow, &NO_ARGS);
-        self.b.switch_to_block(slow);
+        self.enter(slow);
         let sv = self.b.ins().iconst(ty::I32, s.0 as i64);
         let x = self.helper(H::InvokeVirtual, &[sv, recv]).unwrap();
         let out = self.landing(pc);
         self.b.ins().brif(x, ok, &[BlockArg::Value(x)], out, &NO_ARGS);
-        self.b.switch_to_block(fast);
+        self.enter(fast);
         let x = self.b.ins().load(ty::I32, MEM, a, offset_of!(rt::Site, b) as i32);
         self.b.ins().jump(ok, &[BlockArg::Value(x)]);
-        self.b.switch_to_block(ok);
+        self.enter(ok);
         self.addr(r)
     }
     /// Calls the Method at `target` and pushes the result.
@@ -1035,7 +1042,7 @@ impl Tr<'_> {
         let c = self.b.ins().call_indirect(sig, entry, args);
         let r = self.b.inst_results(c).first().copied();
         if let (Kind::Ref, Some(r)) = (ret, r) {
-            self.b.declare_value_needs_stack_map(r);
+            self.refs.values.push(r);
         }
         self.check(pc);
         if let Some(r) = r {
@@ -1078,19 +1085,19 @@ impl Tr<'_> {
         let r = (m.ret != Kind::Void).then(|| self.b.append_block_param(done, t.ir()));
         self.b.ins().brif(same, fast, &NO_ARGS, slow, &NO_ARGS);
 
-        self.b.switch_to_block(slow);
+        self.enter(slow);
         let target = if matches!(guard, Guard::Class(_)) { self.dispatch(cp, args[0], pc) } else { self.addr(got) };
         self.call(target, &arg_types(m), m.ret, args, pc);
         let v = r.map(|_| BlockArg::Value(self.pop()));
         self.b.ins().jump(done, v.as_slice());
 
-        self.b.switch_to_block(fast);
+        self.enter(fast);
         let known = self.nonnull.clone();
         let v = self.inline_body(m, args, pc).map(BlockArg::Value);
         self.nonnull = known;
         self.b.ins().jump(done, v.as_slice());
 
-        self.b.switch_to_block(done);
+        self.enter(done);
         if let Some(r) = r {
             if t == Ty::L { self.push_ref(r) } else { self.push(t, r) }
         }
@@ -1139,7 +1146,7 @@ impl Tr<'_> {
         let ret = self.body.m.ret;
         let r = (ret != Kind::Void).then(|| self.b.append_block_param(done, Ty::of(ret).ir()));
         if let (Kind::Ref, Some(r)) = (ret, r) {
-            self.b.declare_value_needs_stack_map(r);
+            self.refs.values.push(r);
         }
         self.body.done = Some(done);
         // What the caller knows holds in every block.
@@ -1147,8 +1154,11 @@ impl Tr<'_> {
         self.body.nonnull = known;
         self.goto(0);
         self.blocks();
+        for i in self.body.blocks.values() {
+            self.b.seal_block(i.block);
+        }
         self.nonnull = std::mem::take(&mut self.body.nonnull);
-        self.b.switch_to_block(done);
+        self.enter(done);
         r
     }
 
@@ -1254,7 +1264,7 @@ impl Tr<'_> {
             let p = self.position(pc);
         let p = self.b.ins().iconst(ty::I32, p as i64);
             self.b.ins().brif(y, ok, &NO_ARGS, out, &[BlockArg::Value(p)]);
-            self.b.switch_to_block(ok);
+            self.enter(ok);
         }
         let v = if known.is_some_and(|c| c != 0 && c != -1) {
             if rem { self.b.ins().srem(x, y) } else { self.b.ins().sdiv(x, y) }
@@ -1264,13 +1274,13 @@ impl Tr<'_> {
             let (neg, div, done) = (self.cold_block(), self.b.create_block(), self.b.create_block());
             let r = self.b.append_block_param(done, t.ir());
             self.b.ins().brif(c, neg, &NO_ARGS, div, &NO_ARGS);
-            self.b.switch_to_block(neg);
+            self.enter(neg);
             let v = if rem { self.b.ins().iconst(t.ir(), 0) } else { self.b.ins().ineg(x) };
             self.b.ins().jump(done, &[BlockArg::Value(v)]);
-            self.b.switch_to_block(div);
+            self.enter(div);
             let v = if rem { self.b.ins().srem(x, y) } else { self.b.ins().sdiv(x, y) };
             self.b.ins().jump(done, &[BlockArg::Value(v)]);
-            self.b.switch_to_block(done);
+            self.enter(done);
             r
         };
         self.push(t, v);
@@ -1327,7 +1337,7 @@ impl Tr<'_> {
         }
         if let Some(l) = self.lock {
             if let (Some(v), Kind::Ref) = (v, self.body.m.ret) {
-                self.b.declare_value_needs_stack_map(v);
+                self.refs.values.push(v);
             }
             let l = self.b.use_var(l);
             self.helper(H::Unlock, &[l]);

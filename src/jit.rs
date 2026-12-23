@@ -17,6 +17,7 @@
 use crate::arena;
 use crate::interp::Tier;
 use crate::rt;
+use crate::spill::{self, Refs};
 use crate::stack::{Blob, Scope, Site};
 use crate::types::*;
 use crate::vm::*;
@@ -293,6 +294,9 @@ pub fn java_sig(args: &[Ty], ret: Kind) -> ir::Signature {
 /// VM's data, so that any thread can work on it.
 struct Job {
     ctx: Context,
+    refs: Refs,
+    /// Print it.
+    log: bool,
     sites: Vec<Site>,
     slots: Vec<u32>,
     /// `Blob::frame`.
@@ -338,22 +342,21 @@ impl Compiler {
 }
 
 /// Builds a function's IR with `build`.
-fn prepare(sig: ir::Signature, method: M, at_loop: Option<usize>, build: impl FnOnce(FunctionBuilder) -> Vec<Scope>) -> (Box<Job>, Purpose) {
+fn prepare(sig: ir::Signature, method: M, at_loop: Option<usize>, build: impl for<'a> FnOnce(FunctionBuilder<'a>, &'a mut Refs) -> Vec<Scope>) -> (Box<Job>, Purpose) {
     let t0 = Instant::now();
     let j = &mut vm().jit;
     let mut builder = j.builder.take().expect("compilation is not reentrant");
-    let mut job = j.spare.pop().unwrap_or_else(|| Box::new(Job { ctx: Context::new(), sites: vec![], slots: vec![], frame: 0, compile_ns: 0 }));
+    let mut job = j.spare.pop().unwrap_or_else(|| Box::new(Job { ctx: Context::new(), refs: Refs::default(), log: false, sites: vec![], slots: vec![], frame: 0, compile_ns: 0 }));
     job.ctx.clear();
     job.ctx.func.name = UserFuncName::testcase(method.to_string());
     job.ctx.func.signature = sig;
-    let scopes = build(FunctionBuilder::new(&mut job.ctx.func, &mut builder));
+    job.refs.values.clear();
+    job.refs.leaves.clear();
+    let scopes = build(FunctionBuilder::new(&mut job.ctx.func, &mut builder), &mut job.refs);
     let j = &mut vm().jit;
     j.builder = Some(builder);
-    let log = j.log && std::env::var("JVM_LOGJIT").is_ok_and(|v| v.len() > 1 && method.to_string().contains(&v));
-    if log {
-        eprintln!("{}", job.ctx.func.display());
-    }
-    job.ctx.set_disasm(log);
+    job.log = j.log && std::env::var("JVM_LOGJIT").is_ok_and(|v| v.len() > 1 && method.to_string().contains(&v));
+    job.ctx.set_disasm(job.log);
     (job, Purpose { method, at_loop, scopes, build_ns: t0.elapsed().as_nanos() as u64 })
 }
 
@@ -362,6 +365,15 @@ impl Job {
     fn compile(&mut self, isa: &OwnedTargetIsa) {
         let t0 = Instant::now();
         let ctx = &mut self.ctx;
+        // What does not change in a loop should not be seen as new in every
+        // round.
+        ctx.compute_cfg();
+        ctx.compute_domtree();
+        ctx.eliminate_unreachable_code(&**isa).and_then(|()| ctx.remove_constant_phis(&**isa)).expect("valid IR");
+        spill::run(&mut ctx.func, &self.refs);
+        if self.log {
+            eprintln!("{}", ctx.func.display());
+        }
         if let Err(e) = ctx.compile(&**isa, &mut ControlPlane::default()) {
             let e = format!("{:?}", e.inner);
             eprintln!("{}", ctx.func.display());
@@ -506,9 +518,9 @@ fn prepare_method(m: M) -> (Box<Job>, Purpose) {
     let args = arg_types(m);
     let sig = java_sig(&args, m.ret);
     vm().jit.stats.bytecodes += m.code.len();
-    prepare(sig, m, None, |mut b| {
+    prepare(sig, m, None, |mut b, refs| {
         if m.poly != Poly::None {
-            poly_body(b, m, &args);
+            poly_body(b, refs, m, &args);
         } else if m.flags.is_abstract() {
             let (t, _) = start(&mut b);
             let mv = b.ins().iconst(ty::I32, m.0 as i64);
@@ -519,7 +531,7 @@ fn prepare_method(m: M) -> (Box<Job>, Purpose) {
         } else if m.native.is_some() || m.flags.is_native() {
             native_body(b, m, &args);
         } else {
-            return crate::translate::translate(b, m, &args, None);
+            return crate::translate::translate(b, refs, m, &args, None);
         }
         vec![]
     })
@@ -543,7 +555,7 @@ pub fn loop_code(mut m: M, pc: usize) -> Option<usize> {
         let j = &mut vm().jit;
         j.stats.bytecodes += m.code.len();
         j.stats.loops += 1;
-        let job = prepare(sig, m, Some(pc), |b| crate::translate::translate(b, m, &[], Some(from)));
+        let job = prepare(sig, m, Some(pc), |b, refs| crate::translate::translate(b, refs, m, &[], Some(from)));
         if now {
             return Some(finish(job));
         }
@@ -618,11 +630,11 @@ fn ret_raw(b: &mut FunctionBuilder, r: ir::Value, ret: Kind) {
 
 /// The signature-polymorphic methods: find the real target, then pass the
 /// arguments on (see invoke.rs).
-fn poly_body(mut b: FunctionBuilder, m: M, args: &[Ty]) {
+fn poly_body(mut b: FunctionBuilder, refs: &mut Refs, m: M, args: &[Ty]) {
     let (t, mut vals) = start(&mut b);
     for (&v, a) in vals.iter().zip(args) {
         if *a == Ty::L {
-            b.declare_value_needs_stack_map(v);
+            refs.values.push(v);
         }
     }
     let mut args = args.to_vec();
