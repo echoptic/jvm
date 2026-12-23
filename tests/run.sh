@@ -2,14 +2,16 @@
 # Usage: tests/run.sh [Class...]   (default: every tests/*.java except Bench)
 # Compiles the tests for Java 8 and diffs the VM's output against
 # tests/expected/<Class>.txt if present (Java 8 specific output), otherwise
-# against a reference JVM on PATH. Each test runs five times: normally,
+# against a reference JVM on PATH. Each test runs six times: normally,
 # only interpreted, compiled from the first call, compiled after a few
-# calls, which mixes both kinds of frames the most, and without compiling in
-# the background.
-# JVM=<path> tests another executable, MODES=... other options.
+# calls, which mixes both kinds of frames the most, without compiling in
+# the background, and with a collection every 8 KB, which moves whatever is
+# not where the collector looks.
+# JVM=<path> tests another executable, MODES=... other options (a comma
+# separates those of one run).
 cd "$(dirname "$0")" || exit 1
 JVM=${JVM:-../target/release/jvm8}
-MODES=${MODES:-"-Xmx32m -Xint -Xcomp -XX:CompileThreshold=3 -Xbatch"}
+MODES=${MODES:-"-Xmx32m -Xint -Xcomp -XX:CompileThreshold=3 -Xbatch -Xcomp,-Xmn8k"}
 mkdir -p out
 classes=${*:-$(ls *.java | sed 's/\.java$//' | grep -v '^Bench$')}
 for cls in $classes; do sources="$sources $cls.java"; done
@@ -25,7 +27,7 @@ expect() {
 }
 check() {
     out="out/$1$2"
-    timeout 120 "$JVM" -rt ../jre/lib/rt.jar -Xmx32m "$2" -cp out "$1" > "$out.actual" 2>&1
+    timeout 120 "$JVM" -rt ../jre/lib/rt.jar -Xmx32m $(echo "$2" | tr , ' ') -cp out "$1" > "$out.actual" 2>&1
     if diff "out/$1.expected" "$out.actual" > "$out.diff"; then
         echo "PASS $1 $2"
     else

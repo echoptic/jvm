@@ -1696,10 +1696,20 @@ pub fn call_virtual(recv: Ref, name: &[u8], desc: &[u8], args: &[u64]) -> R<u64>
 
 pub fn call_static(class: &[u8], name: &[u8], desc: &[u8], args: &[u64]) -> R<u64> {
     let k = boot_class(class)?;
-    init_class(k)?;
     let m = find_method(k, intern(name), intern(desc))
         .ok_or_else(|| throw("java/lang/NoSuchMethodError", &format!("{}.{}{}", Show(class), Show(name), Show(desc))))?;
-    call(m, args)
+    if k.state == State::Initialized {
+        return call(m, args);
+    }
+    // The class initializer can move the arguments.
+    let refs = args.iter().zip(param_kinds(desc)).enumerate().filter(|(_, (_, k))| *k == Kind::Ref);
+    let refs: Vec<_> = refs.map(|(i, (&v, _))| (i, handle(Ref(v as u32)))).collect();
+    init_class(k)?;
+    let mut args = args.to_vec();
+    for (i, r) in &refs {
+        args[*i] = r.get().v();
+    }
+    call(m, &args)
 }
 
 pub fn get_static(class: &[u8], name: &[u8], desc: &[u8]) -> R<u64> {
