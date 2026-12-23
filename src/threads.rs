@@ -195,11 +195,11 @@ fn remove(list: &mut Vec<T>, t: T) -> bool {
     i.map(|i| list.remove(i)).is_some()
 }
 
-fn acquire_monitor(t: T, m: &'static mut Monitor) {
-    if m.owner.is_some() {
-        let m: *mut Monitor = m;
-        // Other threads change the monitor while this one waits.
-        let m = || unsafe { &mut *m };
+/// `m` is not a `&mut`: other threads change the monitor while this one
+/// blocks, and the compiler must not assume otherwise.
+fn acquire_monitor(t: T, m: *mut Monitor) {
+    let m = || unsafe { &mut *m };
+    if m().owner.is_some() {
         m().entering.push(t);
         set_status(t, status::BLOCKED);
         while m().owner.is_some() {
@@ -208,12 +208,9 @@ fn acquire_monitor(t: T, m: &'static mut Monitor) {
         }
         set_status(t, status::RUNNABLE);
         remove(&mut m().entering, t);
-        m().owner = Some(t);
-        m().count = 1;
-        return;
     }
-    m.owner = Some(t);
-    m.count = 1;
+    m().owner = Some(t);
+    m().count = 1;
 }
 
 /// monitorenter. The GC may move `obj` while this blocks.

@@ -38,6 +38,8 @@ pub struct Jit {
     common_stub: usize,
     pub stats: Stats,
     pub log: bool,
+    /// JVM_PERFMAP: /tmp/perf-<pid>.map, where `perf` looks up symbols.
+    perf_map: Option<std::fs::File>,
     pub verbose: bool,
 }
 
@@ -88,6 +90,7 @@ impl Jit {
             common_stub: common,
             stats: Stats::default(),
             log: std::env::var_os("JVM_LOGJIT").is_some(),
+            perf_map: std::env::var_os("JVM_PERFMAP").and_then(|_| std::fs::File::create(format!("/tmp/perf-{}.map", std::process::id())).ok()),
             verbose: false,
         }
     }
@@ -320,6 +323,10 @@ fn generate(sig: ir::Signature, method: Option<M>, build: impl FnOnce(FunctionBu
         .collect();
     let len = code.len() as u32;
     j.blobs.push(Blob { start: at, len, frame, method, sites: sites.into(), slots: slots.into() });
+    if let (Some(f), Some(m)) = (&mut j.perf_map, method) {
+        use std::io::Write;
+        let _ = writeln!(f, "{at:x} {len:x} {}", *m);
+    }
     j.stats.methods += method.is_some() as usize;
     j.stats.code_bytes += code.len();
     j.stats.build_ns += (t1 - t0).as_nanos() as u64;
