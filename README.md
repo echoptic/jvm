@@ -35,7 +35,7 @@ See the measurements below for compiling everything or nothing instead.
 
 Compiling happens **in the background**. The thread that finds a method hot
 turns it into Cranelift IR, because that reads the VM's data, and hands it to
-a compiler thread, which does the larger part of the work, three quarters of
+a compiler thread, which does the larger part of the work, seven eighths of
 it on the GTNH server. The method stays interpreted until its code is ready.
 At most 8 methods wait at a time, to save memory; others ask again a little
 later. With only one processor, and for `-Xcomp`, the calling thread does it
@@ -53,7 +53,11 @@ guesses where it relies on them, so nothing ever has to be deoptimized.
   calls have an inline cache. A callee's first interpreter slots are the
   caller's operands, so arguments are not copied.
 - **Exceptions** are a pending exception in the thread, checked after calls.
-- **Precise stacks**: Cranelift records where references are at each call.
+- **Precise stacks**: Cranelift records where references are in the frame at
+  each call. A collection moves objects, so compiled code loads a reference
+  again after a call, before its next use, and then keeps it in a register
+  (`src/spill.rs`). Calls on cold paths, such as an allocation that has to
+  collect, load it again on their own path, so common paths do not notice.
   For interpreted frames, a data flow analysis of the bytecode (`src/flow.rs`)
   finds out when a collection happens, so interpreting costs nothing extra.
   The same analysis tells compiled code what it finds when it takes over a
@@ -103,16 +107,20 @@ cannot keep up. HotSpot is 8u with default options.
 
 | | startup | CPU used by then | exploring | tick | peak RSS |
 |---|---|---|---|---|---|
-| **default** | **88 s** | 94 s | 58 s | 10.5 ms | 2.4 GB |
-| compile on the calling thread (`-Xbatch`) | 92 s | 92 s | 59 s | 10.2 ms | 2.4 GB |
-| HotSpot | 120 s | 201 s | 37 s | 7.7 ms | 3.5 GB |
+| **default** | **73 s** | 79 s | 50 s | 8.0 ms | 2.2 GB |
+| loading references before every use, as Cranelift does | 77 s | 83 s | 52 s | 8.9 ms | 2.4 GB |
+| HotSpot | 105 s | 185 s | 34 s | 5.6 ms | 3.4 GB |
 
 The first two rows are means of four runs, made side by side; HotSpot's is of
-two. Startup was 3.5 to 5.8 s shorter in each of the four pairs. The other
-differences between the two, except for the CPU time, are within the noise.
+two. The default was better in each of the four pairs, except in memory, where
+the difference is within the noise.
 
-These are earlier measurements, all without compiling in the background. The
-machine was 10 to 15% faster then, so compare them only with each other:
+Compiling in the background was measured on its own before that, in the same
+way: startup took 88 s with it and 92 s without (`-Xbatch`), and nothing else
+changed much.
+
+These are earlier measurements, without either. The machine's speed varies by
+10 to 15% from day to day, so compare them only with each other:
 
 | | startup | CPU used by then | exploring | tick | peak RSS |
 |---|---|---|---|---|---|
@@ -135,15 +143,14 @@ Thresholds of 300, 1000 and 3000 calls make no difference beyond noise (82 to
 allocator compiles faster but costs 30 s of startup and half the speed in
 game; its `speed` optimization level gains nothing measurable.
 
-Small programs, wall time and peak RSS, 4 cores. Compiling on the calling
-thread, the two ASM rows take 0.56 s, 64 MB and 1.29 s, 80 MB.
+Small programs, wall time and peak RSS, 4 cores:
 
 | | jvm8 | Zig interpreter | HotSpot |
 |---|---|---|---|
 | Hello | 11 ms, 15 MB | 12 ms, 13 MB | 81 ms, 25 MB |
 | `tests/Bench.java` | 101 ms, 31 MB | 331 ms, 26 MB | 389 ms, 66 MB |
-| ASM transforming 1500 classes | 0.44 s, 69 MB | 1.96 s, 68 MB | 0.50 s, 235 MB |
-| the same four times | 1.15 s, 86 MB | 7.51 s, 68 MB | 1.02 s, 367 MB |
+| ASM transforming 1500 classes | 0.39 s, 70 MB | 1.96 s, 68 MB | 0.50 s, 235 MB |
+| the same four times | 1.01 s, 90 MB | 7.51 s, 68 MB | 1.02 s, 367 MB |
 | allocation (GcBench, 114 MB live) | 1.17 s, 168 MB | 6.39 s, 157 MB | 1.41 s, 424 MB |
 
 ## Limits
@@ -166,6 +173,7 @@ thread, the two ASM rows take 0.56 s, 64 MB and 1.29 s, 80 MB.
 | `src/interp.rs` | the interpreter, and calls between it and compiled code |
 | `src/translate.rs` | bytecode to Cranelift IR |
 | `src/inline.rs` | which methods can replace their calls |
+| `src/spill.rs` | where references are during calls: in the frame, for the collector |
 | `src/jit.rs` | running Cranelift, in the background or not, installing code, entry stubs, native method wrappers |
 | `src/rt.rs` | runtime functions compiled code calls |
 | `src/flow.rs` | types of an interpreted frame's slots |
