@@ -258,20 +258,20 @@ extern "C" fn invoke_static(mut s: S) -> u32 {
 /// An inline cache miss: finds the target for `recv`, which becomes the
 /// site's cached class.
 extern "C" fn invoke_virtual(mut s: S, recv: Ref) -> u32 {
-    let h = if s.klass.cp.tag(s.cp) < tag::CLASS_R { Some(handle(recv)) } else { None };
-    let Ok(m) = resolve_method(s.klass, s.cp) else { return 0 };
-    let recv = h.map_or(recv, |h| h.get());
+    let resolved = matches!(s.klass.cp.tag(s.cp), tag::METHOD_R | tag::IMETHOD_R);
+    let (m, recv) = if resolved {
+        (M::from_raw(s.klass.cp.data(s.cp)), recv)
+    } else {
+        let h = handle(recv);
+        let Ok(m) = resolve_method(s.klass, s.cp) else { return 0 };
+        (m, h.get())
+    };
     if m.is_static() {
         throw("java/lang/IncompatibleClassChangeError", &format!("Expecting non-static method {}", *m));
         return 0;
     }
-    let k = recv.klass();
-    if m.klass.is_interface() && !k.all_interfaces.contains(&m.klass) {
-        throw("java/lang/IncompatibleClassChangeError", &format!("Class {} does not implement the requested interface {}", dotted(k), dotted(m.klass)));
-        return 0;
-    }
-    let target = if m.poly != Poly::None { m } else { select(k, m) };
-    s.a = k.0;
+    let Some(target) = crate::interp::dispatch(recv, m) else { return 0 };
+    s.a = recv.klass().0;
     s.b = target.0;
     target.0
 }

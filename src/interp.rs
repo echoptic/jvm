@@ -367,10 +367,9 @@ fn init_if_static(f: F) -> R<()> {
     if f.is_static() { init_class(f.klass) } else { Ok(()) }
 }
 
-/// The method that a virtual or interface call of `m`, which has no vtable
-/// index, runs on `recv`.
+/// The method that a virtual or interface call of `m` runs on `recv`.
 #[inline]
-fn dispatch(recv: Ref, m: M) -> Option<M> {
+pub fn dispatch(recv: Ref, m: M) -> Option<M> {
     let k = recv.klass();
     let d = &mut vm().dispatches[((k.0 >> 3) ^ (m.0 >> 3)) as usize % DISPATCHES];
     if d.k == k && d.m == m {
