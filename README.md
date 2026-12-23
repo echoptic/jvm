@@ -30,7 +30,8 @@ that gets hot inside one long call moves to compiled code in the middle of it
 (on-stack replacement).
 
 The mix matters. Most methods run a few times only: the GTNH server loads
-400,000 methods, and compiling the 13,000 hot ones takes 4 seconds in total.
+400,000 methods, and compiling the hot ones, 18,000 after some time in game,
+takes 6 seconds in total.
 See the measurements below for compiling everything or nothing instead.
 
 Options: `-Xint` only interprets, `-Xcomp` compiles every method on its first
@@ -50,6 +51,10 @@ optimization, so nothing ever has to be deoptimized.
   finds out when a collection happens, so interpreting costs nothing extra.
   The same analysis tells compiled code what it finds when it takes over a
   loop.
+- **Inlining** (`src/inline.rs`): the code of getters, setters and other short
+  methods without branches that cannot throw replaces calls of them. If a
+  subclass could still override the method, the code first compares the
+  receiver's vtable entry, and makes the call if it differs.
 - `Math.sqrt`, `abs`, `min` and `max` compile to instructions.
 
 ## Memory
@@ -89,15 +94,19 @@ cannot keep up. HotSpot is 8u with default options.
 
 | | startup | CPU used by then | exploring | tick | peak RSS |
 |---|---|---|---|---|---|
-| **default** (interpret, then compile) | **85 s** | 85 s | 61 s | 7.7 ms | 2.4 GB |
+| **default** (interpret, then compile) | **85 s** | 84 s | 57 s | 8.7 ms | 2.4 GB |
+| default without inlining (`-XX:-Inline`) | 87 s | 87 s | 62 s | 8.5 ms | 2.4 GB |
 | compile everything (`-Xcomp`) | 167 s | 167 s | 65 s | 8.7 ms | 3.0 GB |
 | only interpret (`-Xint`) | 668 s | 668 s | 519 s | 219 ms | 2.3 GB |
 | the Zig interpreter (`main`) | 457 s | 458 s | 383 s | 125 ms | 2.4 GB |
 | HotSpot | 109 s | 191 s | 32 s | 3.9 ms | 3.5 GB |
 
-The default was measured last; an interface call improvement in it is worth
-about 1 ms of its tick time. Thresholds of 300, 1000 and 3000 calls make no
-difference beyond noise (82 to 90 s). Cranelift's single-pass register
+The first two rows are means of four runs, made side by side; HotSpot's is of
+two and the others are single runs without inlining. Ticks of the same build
+vary from 7.0 to 9.0 ms between runs, so the first three rows do not differ
+there. Inlining takes 11% off the CPU time of exploring and 3% off startup.
+Thresholds of 300, 1000 and 3000 calls make no difference beyond noise (82 to
+90 s). Cranelift's single-pass register
 allocator compiles faster but costs 30 s of startup and half the speed in
 game; its `speed` optimization level gains nothing measurable.
 
@@ -130,6 +139,7 @@ Small programs, wall time and peak RSS, 4 cores:
 | `src/main.rs`, `launch.rs` | command line, boot sequence, `main`, shutdown |
 | `src/interp.rs` | the interpreter, and calls between it and compiled code |
 | `src/translate.rs` | bytecode to Cranelift IR |
+| `src/inline.rs` | which methods can replace their calls |
 | `src/jit.rs` | running Cranelift, installing code, entry stubs, native method wrappers |
 | `src/rt.rs` | runtime functions compiled code calls |
 | `src/flow.rs` | types of an interpreted frame's slots |
