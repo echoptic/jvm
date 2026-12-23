@@ -1035,7 +1035,9 @@ pub fn place_methods(v: Vec<Method>) -> &'static mut [Method] {
 }
 
 fn create_methods(k: &Klass, infos: Vec<MethodInfo>) -> &'static mut [Method] {
-    let has_natives = k.loader == 0 && crate::natives::class_has_natives(k.name.get());
+    // Of the JDK's classes with native methods, only these aren't loaded by the boot loader.
+    let from_jdk = k.loader == 0 || k.name.get().starts_with(b"sun/security/ec/");
+    let has_natives = from_jdk && crate::natives::class_has_natives(k.name.get());
     let mut v = Vec::with_capacity(infos.len());
     for i in infos {
         let mut m = blank_method(i.name, i.desc, i.flags);

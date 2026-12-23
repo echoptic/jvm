@@ -1,0 +1,15 @@
+p256 TLSv1.3 TLS_AES_128_GCM_SHA256: true TLSv1.3 TLS_AES_128_GCM_SHA256 CN=localhost SHA384withECDSA 2
+p256 TLSv1.2 TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256: true TLSv1.2 TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 CN=localhost SHA384withECDSA 2
+p521 TLSv1.3 TLS_AES_128_GCM_SHA256: true TLSv1.3 TLS_AES_128_GCM_SHA256 CN=localhost SHA384withECDSA 2
+p521 TLSv1.2 TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256: true TLSv1.2 TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 CN=localhost SHA384withECDSA 2
+rsa TLSv1.3 TLS_AES_128_GCM_SHA256: true TLSv1.3 TLS_AES_128_GCM_SHA256 CN=localhost SHA384withECDSA 2
+rsa TLSv1.2 TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256: true TLSv1.2 TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 CN=localhost SHA384withECDSA 2
+p256 TLSv1.3 TLS_AES_256_GCM_SHA384: true TLSv1.3 TLS_AES_256_GCM_SHA384 CN=localhost SHA384withECDSA 2
+p256 TLSv1.3 TLS_AES_128_GCM_SHA256, trusting other, at localhost: javax.net.ssl.SSLHandshakeException
+wrong TLSv1.3 TLS_AES_128_GCM_SHA256, trusting ca, at localhost: javax.net.ssl.SSLHandshakeException
+p256 TLSv1.2 TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, trusting other, at localhost: javax.net.ssl.SSLHandshakeException
+wrong TLSv1.2 TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, trusting ca, at localhost: javax.net.ssl.SSLHandshakeException
+https 200 GET /session?n=0
+https 200 GET /session?n=1
+https javax.net.ssl.SSLHandshakeException
+https 200 GET /session?n=3

@@ -33,6 +33,7 @@ const MODULES: &[&[Entry]] = &[
     crate::natives_mgmt::ENTRIES,
     crate::natives_net::ENTRIES,
     crate::natives_process::ENTRIES,
+    crate::natives_ec::ENTRIES,
 ];
 
 struct Table {

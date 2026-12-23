@@ -11,6 +11,7 @@ mod invoke;
 mod jit;
 mod launch;
 mod natives;
+mod natives_ec;
 mod natives_io;
 mod natives_mgmt;
 mod natives_net;

@@ -1,4 +1,6 @@
 # The garbage collector and stack traces walk the native stack by its chain
-# of frame pointers, through the VM's own frames too.
-[build]
+# of frame pointers, through the VM's own frames too; build.rs checks this.
+# As flags for any target they are added to those of a user's own config
+# file, but the environment variable RUSTFLAGS replaces them.
+[target.'cfg(all())']
 rustflags = ["-C", "force-frame-pointers=yes"]

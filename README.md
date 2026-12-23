@@ -18,6 +18,11 @@ target/release/jvm8 -jar app.jar args...          # Main-Class and Class-Path fr
 tests/run.sh                                      # compile the tests with javac --release 8 and diff
 ```
 
+Run cargo in this directory and leave `RUSTFLAGS` unset, or add
+`-C force-frame-pointers=yes` to it: the VM finds references by walking the
+stack along its frame pointers, and `.cargo/config.toml` turns them on. A
+build without them stops with an error.
+
 `rt.jar` comes from any Java 8 runtime, e.g. Ubuntu's `openjdk-8-jre-headless`.
 Only x86-64 Linux is supported.
 
@@ -162,6 +167,8 @@ Small programs, wall time and peak RSS, 4 cores:
   every call site javac 8 emits. Method handles work fully.
 - Weak and soft references behave as strong ones, and finalizers never run.
 - Classes are never unloaded, and there is no bytecode verifier.
+- Elliptic curves are secp256r1, secp384r1, secp521r1 and secp256k1. HotSpot
+  knows more, which its default security settings turn off for TLS.
 - No JNI: Java `native` methods in C libraries cannot be bound. The Zig
   version's `libjvm.so`, for the stock `java` launcher, is not ported.
 
@@ -184,3 +191,4 @@ Small programs, wall time and peak RSS, 4 cores:
 | `src/invoke.rs`, `indy.rs` | `java.lang.invoke` (JSR 292) and lambdas |
 | `src/threads.rs` | threads, monitors, wait/notify, park, signals |
 | `src/natives*.rs` | native methods of `rt.jar` by area |
+| `src/natives_ec.rs` | elliptic curve cryptography of `sunec.jar`, by the RustCrypto crates |
