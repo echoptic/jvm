@@ -3,18 +3,24 @@
 //! The callee's frame is then missing on the native stack, but stack traces
 //! still show it: see `stack::Scope`.
 use crate::interp::Tier;
+use crate::rt::special_target;
 use crate::translate::Outline;
+use crate::types::P;
 use crate::vm::*;
+use rustc_hash::FxHashMap;
 
-/// Longest code, in bytes, of a method that is worth it if it ever runs,
+// More does not make the GTNH server any faster, and its own compiling
+// takes the time away again.
+
+/// Longest code, in bytes, of a method that is worth it if it runs often,
 /// and of one that must be hot itself.
 const SMALL: usize = 35;
-const MEDIUM: usize = 100;
+const MEDIUM: usize = 120;
 /// Methods this small do not make the caller any bigger.
 const TINY: usize = 8;
 /// Bytes that one method takes in altogether.
-const TOTAL: usize = 600;
-const MAX_DEPTH: usize = 6;
+const TOTAL: usize = 300;
+const MAX_DEPTH: usize = 4;
 
 /// Should a call of `m` be replaced, at `depth` calls into a method that
 /// has taken in `sofar` bytes?
@@ -34,9 +40,8 @@ pub fn is_worth(m: M, depth: usize, sofar: usize) -> bool {
         if depth > MAX_DEPTH || sofar + len > TOTAL {
             return false;
         }
-        // Calls it got while others were counted: is this one ever made?
         let hot = m.tier == Tier::Compiled || m.heat >= j.call_limit;
-        if !hot && (len > SMALL || m.heat < j.call_limit / 32) {
+        if !hot && (len > SMALL || m.heat < j.call_limit / 4) {
             return false;
         }
     }
@@ -46,6 +51,91 @@ pub fn is_worth(m: M, depth: usize, sofar: usize) -> bool {
         return false;
     }
     !crate::flow::has_subroutines(code)
+}
+
+/// The receiver classes that the interpreter met at a call site.
+#[derive(Clone, Copy)]
+struct Receiver {
+    /// The instruction's address.
+    site: usize,
+    /// The usual class, and how often it was that or another one.
+    klass: K,
+    hits: u16,
+    misses: u16,
+}
+const SITES: usize = 1 << 14;
+
+/// Sites share entries, but a method gets compiled right after it has been
+/// busy. What its calls look like then is kept, for the methods that take
+/// its code in later.
+pub struct Receivers {
+    recent: Box<[Receiver]>,
+    kept: FxHashMap<usize, K>,
+}
+impl Default for Receivers {
+    fn default() -> Self {
+        let none = Receiver { site: 0, klass: P::NULL, hits: 0, misses: 0 };
+        Receivers { recent: vec![none; SITES].into(), kept: FxHashMap::default() }
+    }
+}
+fn slot(site: usize) -> usize {
+    (site ^ site >> 14) % SITES
+}
+
+/// The virtual or interface call at `site` has a receiver of class `klass`.
+#[inline]
+pub fn record(site: *const u8, klass: K) {
+    let site = site as usize;
+    let r = &mut vm().receivers.recent[slot(site)];
+    if r.site == site && r.klass == klass {
+        r.hits = r.hits.saturating_add(1);
+    } else if r.site == site && r.misses < r.hits {
+        r.misses += 1;
+    } else {
+        *r = Receiver { site, klass, hits: 1, misses: 0 };
+    }
+}
+
+/// The class of nearly all receivers at `site`, a call of `m`.
+fn usual_receiver(site: *const u8, m: M) -> Option<K> {
+    let site = site as usize;
+    let v = &mut vm().receivers;
+    if let Some(&k) = v.kept.get(&site) {
+        return Some(k);
+    }
+    let r = v.recent[slot(site)];
+    if r.site != site || r.hits < 2 || r.misses > r.hits / 8 || !is_assignable(r.klass, m.klass) {
+        return None;
+    }
+    v.kept.insert(site, r.klass);
+    Some(r.klass)
+}
+
+/// What must hold for a call to run the expected method.
+pub enum Guard {
+    Nothing,
+    /// The receiver's vtable has the method at this index.
+    Vtable(u16),
+    Class(K),
+}
+
+/// The method that the call of `m` at `site` in class `k` runs, as far as
+/// one can tell. `op` is its opcode.
+pub fn target(op: u8, m: M, k: K, site: *const u8) -> Option<(M, Guard)> {
+    match op {
+        0xb7 => Some((special_target(k, m), Guard::Nothing)),
+        0xb8 => Some((m, Guard::Nothing)),
+        0xb6 if is_final(m) => Some((m, Guard::Nothing)),
+        _ if m.vtable_index != NO_VTABLE => {
+            let i = m.vtable_index;
+            let t = if m.overridden { usual_receiver(site, m)?.vtable()[i as usize] } else { m };
+            Some((t, Guard::Vtable(i)))
+        }
+        _ => {
+            let k = usual_receiver(site, m)?;
+            Some((select(k, m), Guard::Class(k)))
+        }
+    }
 }
 
 /// Can no class override `m`?

@@ -840,6 +840,9 @@ unsafe fn run(mut t: T, mut m: M, base: *mut u64) -> u64 {
                                 npe!();
                             }
                             if op != 0xb7 {
+                                if c.overridden || c.vtable_index == NO_VTABLE {
+                                    crate::inline::record(ip, r.klass());
+                                }
                                 c = if c.vtable_index != NO_VTABLE {
                                     r.klass().vtable()[c.vtable_index as usize]
                                 } else {

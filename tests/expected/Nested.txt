@@ -1,8 +1,8 @@
 14439501 42000
 10802771
-0 -1 abc: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:171
-0 -1 5: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:171
-0 -1 null: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:171
+0 -1 abc: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:182
+0 -1 5: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:182
+0 -1 null: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:182
 0 0 abc: 4 
 0 0 5: 4 
 0 0 null: 4 
@@ -15,15 +15,15 @@
 0 3 abc: 7 
 0 3 5: 7 
 0 3 null: 7 
-0 4 abc: -2996 ArrayIndexOutOfBoundsException() at:21 at2:22 mix:35 inner:48 middle:57 outer:71 run:83 main:171
-0 4 5: -2996 ArrayIndexOutOfBoundsException() at:21 at2:22 mix:35 inner:48 middle:57 outer:71 run:83 main:171
-0 4 null: -2996 ArrayIndexOutOfBoundsException() at:21 at2:22 mix:35 inner:48 middle:57 outer:71 run:83 main:171
-0 5 abc: -2995 ArrayIndexOutOfBoundsException() at:21 at2:22 mix:35 inner:48 middle:57 outer:71 run:83 main:171
-0 5 5: -2995 ArrayIndexOutOfBoundsException() at:21 at2:22 mix:35 inner:48 middle:57 outer:71 run:83 main:171
-0 5 null: -2995 ArrayIndexOutOfBoundsException() at:21 at2:22 mix:35 inner:48 middle:57 outer:71 run:83 main:171
-1 -1 abc: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:171
-1 -1 5: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:171
-1 -1 null: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:171
+0 4 abc: -2996 ArrayIndexOutOfBoundsException() at:21 at2:22 mix:35 inner:48 middle:57 outer:71 run:83 main:182
+0 4 5: -2996 ArrayIndexOutOfBoundsException() at:21 at2:22 mix:35 inner:48 middle:57 outer:71 run:83 main:182
+0 4 null: -2996 ArrayIndexOutOfBoundsException() at:21 at2:22 mix:35 inner:48 middle:57 outer:71 run:83 main:182
+0 5 abc: -2995 ArrayIndexOutOfBoundsException() at:21 at2:22 mix:35 inner:48 middle:57 outer:71 run:83 main:182
+0 5 5: -2995 ArrayIndexOutOfBoundsException() at:21 at2:22 mix:35 inner:48 middle:57 outer:71 run:83 main:182
+0 5 null: -2995 ArrayIndexOutOfBoundsException() at:21 at2:22 mix:35 inner:48 middle:57 outer:71 run:83 main:182
+1 -1 abc: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:182
+1 -1 5: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:182
+1 -1 null: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:182
 1 0 abc: -997 
 1 0 5: -997 
 1 0 null: -997 
@@ -42,9 +42,9 @@
 1 5 abc: 23 
 1 5 5: 23 
 1 5 null: 23 
-2 -1 abc: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:171
-2 -1 5: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:171
-2 -1 null: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:171
+2 -1 abc: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:182
+2 -1 5: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:182
+2 -1 null: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:182
 2 0 abc: -997 
 2 0 5: -997 
 2 0 null: -997 
@@ -63,30 +63,30 @@
 2 5 abc: 3 
 2 5 5: 3 
 2 5 null: 3 
-3 -1 abc: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:171
-3 -1 5: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:171
-3 -1 null: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:171
+3 -1 abc: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:182
+3 -1 5: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:182
+3 -1 null: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:182
 3 0 abc: 6 
-3 0 5: -1989 ClassCastException() cast:25 len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:171
-3 0 null: ! NullPointerException() len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:171
+3 0 5: -1989 ClassCastException() cast:25 len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:182
+3 0 null: ! NullPointerException() len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:182
 3 1 abc: 6 
-3 1 5: -1984 ClassCastException() cast:25 len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:171
-3 1 null: ! NullPointerException() len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:171
+3 1 5: -1984 ClassCastException() cast:25 len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:182
+3 1 null: ! NullPointerException() len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:182
 3 2 abc: 6 
-3 2 5: -1979 ClassCastException() cast:25 len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:171
-3 2 null: ! NullPointerException() len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:171
+3 2 5: -1979 ClassCastException() cast:25 len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:182
+3 2 null: ! NullPointerException() len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:182
 3 3 abc: 6 
-3 3 5: -1974 ClassCastException() cast:25 len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:171
-3 3 null: ! NullPointerException() len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:171
+3 3 5: -1974 ClassCastException() cast:25 len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:182
+3 3 null: ! NullPointerException() len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:182
 3 4 abc: 6 
-3 4 5: -1969 ClassCastException() cast:25 len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:171
-3 4 null: ! NullPointerException() len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:171
+3 4 5: -1969 ClassCastException() cast:25 len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:182
+3 4 null: ! NullPointerException() len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:182
 3 5 abc: 6 
-3 5 5: -1964 ClassCastException() cast:25 len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:171
-3 5 null: ! NullPointerException() len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:171
-4 -1 abc: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:171
-4 -1 5: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:171
-4 -1 null: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:171
+3 5 5: -1964 ClassCastException() cast:25 len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:182
+3 5 null: ! NullPointerException() len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:182
+4 -1 abc: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:182
+4 -1 5: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:182
+4 -1 null: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:182
 4 0 abc: 6 
 4 0 5: 6 
 4 0 null: 6 
@@ -99,36 +99,36 @@
 4 3 abc: 3 
 4 3 5: 3 
 4 3 null: 3 
-4 4 abc: -4000 NegativeArraySizeException() make:27 mix:39 inner:48 middle:57 outer:71 run:83 main:171
-4 4 5: -4000 NegativeArraySizeException() make:27 mix:39 inner:48 middle:57 outer:71 run:83 main:171
-4 4 null: -4000 NegativeArraySizeException() make:27 mix:39 inner:48 middle:57 outer:71 run:83 main:171
-4 5 abc: -4000 NegativeArraySizeException() make:27 mix:39 inner:48 middle:57 outer:71 run:83 main:171
-4 5 5: -4000 NegativeArraySizeException() make:27 mix:39 inner:48 middle:57 outer:71 run:83 main:171
-4 5 null: -4000 NegativeArraySizeException() make:27 mix:39 inner:48 middle:57 outer:71 run:83 main:171
-5 -1 abc: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:171
-5 -1 5: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:171
-5 -1 null: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:171
-5 0 abc: -1983 ArrayStoreException(java.lang.String) put:28 mix:40 inner:48 middle:57 outer:71 run:83 main:171
+4 4 abc: -4000 NegativeArraySizeException() make:27 mix:39 inner:48 middle:57 outer:71 run:83 main:182
+4 4 5: -4000 NegativeArraySizeException() make:27 mix:39 inner:48 middle:57 outer:71 run:83 main:182
+4 4 null: -4000 NegativeArraySizeException() make:27 mix:39 inner:48 middle:57 outer:71 run:83 main:182
+4 5 abc: -4000 NegativeArraySizeException() make:27 mix:39 inner:48 middle:57 outer:71 run:83 main:182
+4 5 5: -4000 NegativeArraySizeException() make:27 mix:39 inner:48 middle:57 outer:71 run:83 main:182
+4 5 null: -4000 NegativeArraySizeException() make:27 mix:39 inner:48 middle:57 outer:71 run:83 main:182
+5 -1 abc: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:182
+5 -1 5: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:182
+5 -1 null: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:182
+5 0 abc: -1983 ArrayStoreException(java.lang.String) put:28 mix:40 inner:48 middle:57 outer:71 run:83 main:182
 5 0 5: 4 
 5 0 null: 4 
-5 1 abc: -1978 ArrayStoreException(java.lang.String) put:28 mix:40 inner:48 middle:57 outer:71 run:83 main:171
+5 1 abc: -1978 ArrayStoreException(java.lang.String) put:28 mix:40 inner:48 middle:57 outer:71 run:83 main:182
 5 1 5: 4 
 5 1 null: 4 
-5 2 abc: -1973 ArrayStoreException(java.lang.String) put:28 mix:40 inner:48 middle:57 outer:71 run:83 main:171
+5 2 abc: -1973 ArrayStoreException(java.lang.String) put:28 mix:40 inner:48 middle:57 outer:71 run:83 main:182
 5 2 5: 4 
 5 2 null: 4 
-5 3 abc: -1968 ArrayStoreException(java.lang.String) put:28 mix:40 inner:48 middle:57 outer:71 run:83 main:171
+5 3 abc: -1968 ArrayStoreException(java.lang.String) put:28 mix:40 inner:48 middle:57 outer:71 run:83 main:182
 5 3 5: 4 
 5 3 null: 4 
-5 4 abc: -1963 ArrayStoreException(java.lang.String) put:28 mix:40 inner:48 middle:57 outer:71 run:83 main:171
+5 4 abc: -1963 ArrayStoreException(java.lang.String) put:28 mix:40 inner:48 middle:57 outer:71 run:83 main:182
 5 4 5: 4 
 5 4 null: 4 
-5 5 abc: -1958 ArrayStoreException(java.lang.String) put:28 mix:40 inner:48 middle:57 outer:71 run:83 main:171
+5 5 abc: -1958 ArrayStoreException(java.lang.String) put:28 mix:40 inner:48 middle:57 outer:71 run:83 main:182
 5 5 5: 4 
 5 5 null: 4 
-6 -1 abc: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:171
-6 -1 5: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:171
-6 -1 null: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:171
+6 -1 abc: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:182
+6 -1 5: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:182
+6 -1 null: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:182
 6 0 abc: 9 
 6 0 5: 9 
 6 0 null: 9 
@@ -147,9 +147,9 @@
 6 5 abc: 9 
 6 5 5: 9 
 6 5 null: 9 
-0 -1 abc: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:171
-0 -1 5: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:171
-0 -1 null: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:171
+0 -1 abc: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:182
+0 -1 5: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:182
+0 -1 null: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:182
 0 0 abc: 4 
 0 0 5: 4 
 0 0 null: 4 
@@ -162,15 +162,15 @@
 0 3 abc: 7 
 0 3 5: 7 
 0 3 null: 7 
-0 4 abc: -2996 ArrayIndexOutOfBoundsException() at:21 at2:22 mix:35 inner:48 middle:57 outer:71 run:83 main:171
-0 4 5: -2996 ArrayIndexOutOfBoundsException() at:21 at2:22 mix:35 inner:48 middle:57 outer:71 run:83 main:171
-0 4 null: -2996 ArrayIndexOutOfBoundsException() at:21 at2:22 mix:35 inner:48 middle:57 outer:71 run:83 main:171
-0 5 abc: -2995 ArrayIndexOutOfBoundsException() at:21 at2:22 mix:35 inner:48 middle:57 outer:71 run:83 main:171
-0 5 5: -2995 ArrayIndexOutOfBoundsException() at:21 at2:22 mix:35 inner:48 middle:57 outer:71 run:83 main:171
-0 5 null: -2995 ArrayIndexOutOfBoundsException() at:21 at2:22 mix:35 inner:48 middle:57 outer:71 run:83 main:171
-1 -1 abc: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:171
-1 -1 5: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:171
-1 -1 null: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:171
+0 4 abc: -2996 ArrayIndexOutOfBoundsException() at:21 at2:22 mix:35 inner:48 middle:57 outer:71 run:83 main:182
+0 4 5: -2996 ArrayIndexOutOfBoundsException() at:21 at2:22 mix:35 inner:48 middle:57 outer:71 run:83 main:182
+0 4 null: -2996 ArrayIndexOutOfBoundsException() at:21 at2:22 mix:35 inner:48 middle:57 outer:71 run:83 main:182
+0 5 abc: -2995 ArrayIndexOutOfBoundsException() at:21 at2:22 mix:35 inner:48 middle:57 outer:71 run:83 main:182
+0 5 5: -2995 ArrayIndexOutOfBoundsException() at:21 at2:22 mix:35 inner:48 middle:57 outer:71 run:83 main:182
+0 5 null: -2995 ArrayIndexOutOfBoundsException() at:21 at2:22 mix:35 inner:48 middle:57 outer:71 run:83 main:182
+1 -1 abc: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:182
+1 -1 5: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:182
+1 -1 null: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:182
 1 0 abc: -997 
 1 0 5: -997 
 1 0 null: -997 
@@ -189,9 +189,9 @@
 1 5 abc: 23 
 1 5 5: 23 
 1 5 null: 23 
-2 -1 abc: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:171
-2 -1 5: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:171
-2 -1 null: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:171
+2 -1 abc: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:182
+2 -1 5: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:182
+2 -1 null: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:182
 2 0 abc: -997 
 2 0 5: -997 
 2 0 null: -997 
@@ -210,30 +210,30 @@
 2 5 abc: 3 
 2 5 5: 3 
 2 5 null: 3 
-3 -1 abc: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:171
-3 -1 5: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:171
-3 -1 null: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:171
+3 -1 abc: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:182
+3 -1 5: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:182
+3 -1 null: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:182
 3 0 abc: 6 
-3 0 5: -1989 ClassCastException() cast:25 len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:171
-3 0 null: ! NullPointerException() len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:171
+3 0 5: -1989 ClassCastException() cast:25 len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:182
+3 0 null: ! NullPointerException() len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:182
 3 1 abc: 6 
-3 1 5: -1984 ClassCastException() cast:25 len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:171
-3 1 null: ! NullPointerException() len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:171
+3 1 5: -1984 ClassCastException() cast:25 len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:182
+3 1 null: ! NullPointerException() len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:182
 3 2 abc: 6 
-3 2 5: -1979 ClassCastException() cast:25 len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:171
-3 2 null: ! NullPointerException() len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:171
+3 2 5: -1979 ClassCastException() cast:25 len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:182
+3 2 null: ! NullPointerException() len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:182
 3 3 abc: 6 
-3 3 5: -1974 ClassCastException() cast:25 len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:171
-3 3 null: ! NullPointerException() len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:171
+3 3 5: -1974 ClassCastException() cast:25 len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:182
+3 3 null: ! NullPointerException() len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:182
 3 4 abc: 6 
-3 4 5: -1969 ClassCastException() cast:25 len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:171
-3 4 null: ! NullPointerException() len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:171
+3 4 5: -1969 ClassCastException() cast:25 len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:182
+3 4 null: ! NullPointerException() len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:182
 3 5 abc: 6 
-3 5 5: -1964 ClassCastException() cast:25 len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:171
-3 5 null: ! NullPointerException() len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:171
-4 -1 abc: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:171
-4 -1 5: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:171
-4 -1 null: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:171
+3 5 5: -1964 ClassCastException() cast:25 len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:182
+3 5 null: ! NullPointerException() len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:182
+4 -1 abc: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:182
+4 -1 5: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:182
+4 -1 null: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:182
 4 0 abc: 6 
 4 0 5: 6 
 4 0 null: 6 
@@ -246,36 +246,36 @@
 4 3 abc: 3 
 4 3 5: 3 
 4 3 null: 3 
-4 4 abc: -4000 NegativeArraySizeException() make:27 mix:39 inner:48 middle:57 outer:71 run:83 main:171
-4 4 5: -4000 NegativeArraySizeException() make:27 mix:39 inner:48 middle:57 outer:71 run:83 main:171
-4 4 null: -4000 NegativeArraySizeException() make:27 mix:39 inner:48 middle:57 outer:71 run:83 main:171
-4 5 abc: -4000 NegativeArraySizeException() make:27 mix:39 inner:48 middle:57 outer:71 run:83 main:171
-4 5 5: -4000 NegativeArraySizeException() make:27 mix:39 inner:48 middle:57 outer:71 run:83 main:171
-4 5 null: -4000 NegativeArraySizeException() make:27 mix:39 inner:48 middle:57 outer:71 run:83 main:171
-5 -1 abc: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:171
-5 -1 5: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:171
-5 -1 null: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:171
-5 0 abc: -1983 ArrayStoreException(java.lang.String) put:28 mix:40 inner:48 middle:57 outer:71 run:83 main:171
+4 4 abc: -4000 NegativeArraySizeException() make:27 mix:39 inner:48 middle:57 outer:71 run:83 main:182
+4 4 5: -4000 NegativeArraySizeException() make:27 mix:39 inner:48 middle:57 outer:71 run:83 main:182
+4 4 null: -4000 NegativeArraySizeException() make:27 mix:39 inner:48 middle:57 outer:71 run:83 main:182
+4 5 abc: -4000 NegativeArraySizeException() make:27 mix:39 inner:48 middle:57 outer:71 run:83 main:182
+4 5 5: -4000 NegativeArraySizeException() make:27 mix:39 inner:48 middle:57 outer:71 run:83 main:182
+4 5 null: -4000 NegativeArraySizeException() make:27 mix:39 inner:48 middle:57 outer:71 run:83 main:182
+5 -1 abc: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:182
+5 -1 5: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:182
+5 -1 null: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:182
+5 0 abc: -1983 ArrayStoreException(java.lang.String) put:28 mix:40 inner:48 middle:57 outer:71 run:83 main:182
 5 0 5: 4 
 5 0 null: 4 
-5 1 abc: -1978 ArrayStoreException(java.lang.String) put:28 mix:40 inner:48 middle:57 outer:71 run:83 main:171
+5 1 abc: -1978 ArrayStoreException(java.lang.String) put:28 mix:40 inner:48 middle:57 outer:71 run:83 main:182
 5 1 5: 4 
 5 1 null: 4 
-5 2 abc: -1973 ArrayStoreException(java.lang.String) put:28 mix:40 inner:48 middle:57 outer:71 run:83 main:171
+5 2 abc: -1973 ArrayStoreException(java.lang.String) put:28 mix:40 inner:48 middle:57 outer:71 run:83 main:182
 5 2 5: 4 
 5 2 null: 4 
-5 3 abc: -1968 ArrayStoreException(java.lang.String) put:28 mix:40 inner:48 middle:57 outer:71 run:83 main:171
+5 3 abc: -1968 ArrayStoreException(java.lang.String) put:28 mix:40 inner:48 middle:57 outer:71 run:83 main:182
 5 3 5: 4 
 5 3 null: 4 
-5 4 abc: -1963 ArrayStoreException(java.lang.String) put:28 mix:40 inner:48 middle:57 outer:71 run:83 main:171
+5 4 abc: -1963 ArrayStoreException(java.lang.String) put:28 mix:40 inner:48 middle:57 outer:71 run:83 main:182
 5 4 5: 4 
 5 4 null: 4 
-5 5 abc: -1958 ArrayStoreException(java.lang.String) put:28 mix:40 inner:48 middle:57 outer:71 run:83 main:171
+5 5 abc: -1958 ArrayStoreException(java.lang.String) put:28 mix:40 inner:48 middle:57 outer:71 run:83 main:182
 5 5 5: 4 
 5 5 null: 4 
-6 -1 abc: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:171
-6 -1 5: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:171
-6 -1 null: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:171
+6 -1 abc: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:182
+6 -1 5: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:182
+6 -1 null: ! IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:182
 6 0 abc: 9 
 6 0 5: 9 
 6 0 null: 9 
@@ -294,19 +294,69 @@
 6 5 abc: 9 
 6 5 5: 9 
 6 5 null: 9 
-ArrayIndexOutOfBoundsException() at:21 at2:22 mix:35 inner:48 middle:57 outer:71 run:83 main:176ClassCastException() cast:25 len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:176IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:17666444
+ArrayIndexOutOfBoundsException() at:21 at2:22 mix:35 inner:48 middle:57 outer:71 run:83 main:187ClassCastException() cast:25 len:26 mix:38 inner:48 middle:57 outer:71 run:83 main:187IllegalStateException(neg -1) raise:30 mix:33 inner:48 middle:57 outer:71 run:83 main:18766444
 129 132 141
-UnsupportedOperationException(B) f:119 virt:122 main:179
-ArrayIndexOutOfBoundsException() g:115 virt:122 main:181
-ArrayIndexOutOfBoundsException() g:115 g:120 virt:122 main:183
-NullPointerException() virt:122 main:184
+UnsupportedOperationException(B) f:119 virt:122 main:190
+ArrayIndexOutOfBoundsException() g:115 virt:122 main:192
+ArrayIndexOutOfBoundsException() g:115 g:120 virt:122 main:194
+NullPointerException() virt:122 main:195
 -2 false
-IllegalArgumentException(13) locked:127 main:186
+IllegalArgumentException(13) locked:127 main:197
 Nested.here(Nested.java:136)
 Nested.hereToo(Nested.java:137)
 Nested.where(Nested.java:140)
-Nested.main(Nested.java:187)
-8RuntimeException(always 5) always:145 caught:146 main:188
+Nested.main(Nested.java:198)
+7299000 1054 1054
+1013051 3
+IllegalArgumentException(square) area:146 shapes:149 shapesOrError:152 main:209
+117
+130
+143
+IllegalArgumentException(square) area:146 shapes:149 shapesOrError:152 main:209
+87
+80
+73
+IllegalArgumentException(square) area:146 shapes:149 shapesOrError:152 main:209
+NullPointerException() shapes:149 shapesOrError:152 main:209
+NullPointerException() shapes:149 shapesOrError:152 main:209
+NullPointerException() shapes:149 shapesOrError:152 main:209
+IllegalArgumentException(square) area:146 shapes:149 shapesOrError:152 main:209
+108
+115
+122
+91
+78
+65
+52
+NullPointerException() shapes:149 shapesOrError:152 main:209
+NullPointerException() shapes:149 shapesOrError:152 main:209
+NullPointerException() shapes:149 shapesOrError:152 main:209
+NullPointerException() shapes:149 shapesOrError:152 main:209
+IllegalArgumentException(square) area:146 shapes:149 shapesOrError:152 main:209
+90
+ArrayIndexOutOfBoundsException() area:148 shapes:149 shapesOrError:152 main:209
+110
+70
+60
+ArrayIndexOutOfBoundsException() area:148 shapes:149 shapesOrError:152 main:209
+40
+NullPointerException() shapes:149 shapesOrError:152 main:209
+NullPointerException() shapes:149 shapesOrError:152 main:209
+ArrayIndexOutOfBoundsException() area:148 shapes:149 shapesOrError:152 main:209
+NullPointerException() shapes:149 shapesOrError:152 main:209
+NullPointerException() shapes:149 shapesOrError:152 main:209
+NullPointerException() shapes:149 shapesOrError:152 main:209
+NullPointerException() shapes:149 shapesOrError:152 main:209
+NullPointerException() shapes:149 shapesOrError:152 main:209
+NullPointerException() shapes:149 shapesOrError:152 main:209
+NullPointerException() shapes:149 shapesOrError:152 main:209
+NullPointerException() shapes:149 shapesOrError:152 main:209
+NullPointerException() shapes:149 shapesOrError:152 main:209
+NullPointerException() shapes:149 shapesOrError:152 main:209
+NullPointerException() shapes:149 shapesOrError:152 main:209
+NullPointerException() shapes:149 shapesOrError:152 main:209
+NullPointerException() shapes:149 shapesOrError:152 main:209
+8RuntimeException(always 5) always:156 caught:157 main:210
 17.5 9.0
 overflow true
 50

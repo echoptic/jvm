@@ -141,6 +141,17 @@ public class Nested {
     }
     static double wide(long a, double b, int c, float d) { if (c > 3) return a * b; return a - b + c * d; }
 
+    // Call sites that meet one class for long, and then others.
+    interface Shape { int area(int k); default int twice(int k) { return area(k) * 2; } }
+    static class Square implements Shape { int s = 3; public int area(int k) { if (k < 0) throw new IllegalArgumentException("square"); return s * s + k; } }
+    static class Rect extends Square { int w = 2; public int area(int k) { return s * w - k; } public String toString() { return "rect" + w; } }
+    static class Odd implements Shape { public int area(int k) { return k == 1 ? arr[k + 9] : k; } public int twice(int k) { return -k; } public int hashCode() { return 5; } }
+    static int shapes(Shape s, Square q, int k) { return s.area(k) + s.twice(k) + q.area(k) * 10 + s.hashCode() % 1; }
+    static int each(Collection<? extends Object> c) { int n = 0; for (Object o : c) n = n * 31 + o.toString().length(); return n; }
+    static String shapesOrError(Shape s, Square q, int k) {
+        try { return "" + shapes(s, q, k); } catch (RuntimeException e) { return trace(e); }
+    }
+
     /** Never returns normally. */
     static int always(int i) { while (true) { if (i++ > 3) throw new RuntimeException("always " + i); } }
     static int caught(int i) { try { return always(i); } catch (RuntimeException e) { last = e; return e.getMessage().length(); } }
@@ -185,6 +196,17 @@ public class Nested {
         System.out.println(tryLocked(13) + " " + Thread.holdsLock(lock));
         try { locked(13); } catch (IllegalArgumentException e) { System.out.println(trace(e)); }
         for (StackTraceElement e : where(true)) if (e.getClassName().equals("Nested")) System.out.println(e);
+        Square sq = new Square();
+        long areas = 0;
+        List<Object> strings = new ArrayList<>(Arrays.asList("a", "bcd", ""));
+        for (int i = 0; i < N; i++) areas += shapes(sq, sq, i & 7) + each(strings);
+        System.out.println(areas + " " + each(new LinkedHashSet<>(strings)) + " " + each(new ArrayDeque<>(strings)));
+        strings.add(new Rect());
+        strings.add(17);
+        System.out.println(each(strings) + " " + each(Collections.singleton(1.5)));
+        for (Shape s : new Shape[] {sq, new Rect(), new Odd(), null})
+            for (Square q : new Square[] {sq, new Rect(), null})
+                for (int k = -1; k < 3; k++) System.out.println(shapesOrError(s, q, k));
         System.out.println(caught(1) + trace(last));
         System.out.println(wide(7, 2.5, 4, 1f) + " " + wide(7, 2.5, 3, 1.5f));
         try { overflow(1); } catch (StackOverflowError e) { System.out.println("overflow " + e.getStackTrace()[3].getMethodName().startsWith("overflow")); }

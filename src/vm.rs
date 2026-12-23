@@ -354,6 +354,7 @@ pub struct Vm {
     pub dispatch_cache: FxHashMap<(K, M), M>,
     /// The interpreter's direct-mapped front of `dispatch_cache`.
     pub dispatches: Box<[Dispatch; DISPATCHES]>,
+    pub receivers: crate::inline::Receivers,
     /// Which slots of an interpreted frame are references, by method and
     /// bytecode index.
     pub slot_maps: FxHashMap<(M, u16), Box<[u32]>>,
@@ -471,6 +472,7 @@ pub fn create(o: &Options) {
         intern_map: FxHashMap::default(),
         dispatch_cache: FxHashMap::default(),
         dispatches: Box::new([NO_DISPATCH; DISPATCHES]),
+        receivers: Default::default(),
         slot_maps: FxHashMap::default(),
         lambda_counter: 0,
         anon_counter: 0,

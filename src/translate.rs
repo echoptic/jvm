@@ -14,7 +14,7 @@
 use crate::arena;
 use crate::classfile::tag;
 use crate::heap::{DATA, LENGTH};
-use crate::inline;
+use crate::inline::{self, Guard};
 use crate::jit::{MEM, Ty, arg_types, call_helper, finalize, java_sig, loc, zero_return};
 use crate::rt::{self, H, HEADER_KLASS, S, site};
 use crate::stack::{PC_IN_THREAD, Scope, position};
@@ -970,7 +970,7 @@ impl Tr<'_> {
                 return;
             }
         }
-        if self.try_inline(op, m, &args, pc) {
+        if m.is_some_and(|m| self.try_inline(op, cp, m, &args, pc)) {
             return;
         }
         // `target`: the Method to run.
@@ -1001,27 +1001,32 @@ impl Tr<'_> {
             }
             _ => {
                 self.null_check(args[0], pc);
-                let s = site(k, cp, 0);
-                let rk = self.klass_of(args[0]);
-                let a = self.b.ins().iconst(ty::I64, s.0 as i64);
-                let cached = self.b.ins().load(ty::I32, MEM, a, offset_of!(rt::Site, a) as i32);
-                let hit = self.b.ins().icmp(IntCC::Equal, cached, rk);
-                let (fast, slow, ok) = (self.b.create_block(), self.cold_block(), self.b.create_block());
-                let r = self.b.append_block_param(ok, ty::I32);
-                self.b.ins().brif(hit, fast, &NO_ARGS, slow, &NO_ARGS);
-                self.b.switch_to_block(slow);
-                let sv = self.b.ins().iconst(ty::I32, s.0 as i64);
-                let x = self.helper(H::InvokeVirtual, &[sv, args[0]]).unwrap();
-                let out = self.landing(pc);
-                self.b.ins().brif(x, ok, &[BlockArg::Value(x)], out, &NO_ARGS);
-                self.b.switch_to_block(fast);
-                let x = self.b.ins().load(ty::I32, MEM, a, offset_of!(rt::Site, b) as i32);
-                self.b.ins().jump(ok, &[BlockArg::Value(x)]);
-                self.b.switch_to_block(ok);
-                self.addr(r)
+                self.dispatch(cp, args[0], pc)
             }
         };
         self.call(target, &types, ret, &args, pc);
+    }
+    /// The method that a call of `cp` runs on `recv`, by the call's inline
+    /// cache.
+    fn dispatch(&mut self, cp: u16, recv: Value, pc: usize) -> Value {
+        let s = site(self.body.k, cp, 0);
+        let rk = self.klass_of(recv);
+        let a = self.b.ins().iconst(ty::I64, s.0 as i64);
+        let cached = self.b.ins().load(ty::I32, MEM, a, offset_of!(rt::Site, a) as i32);
+        let hit = self.b.ins().icmp(IntCC::Equal, cached, rk);
+        let (fast, slow, ok) = (self.b.create_block(), self.cold_block(), self.b.create_block());
+        let r = self.b.append_block_param(ok, ty::I32);
+        self.b.ins().brif(hit, fast, &NO_ARGS, slow, &NO_ARGS);
+        self.b.switch_to_block(slow);
+        let sv = self.b.ins().iconst(ty::I32, s.0 as i64);
+        let x = self.helper(H::InvokeVirtual, &[sv, recv]).unwrap();
+        let out = self.landing(pc);
+        self.b.ins().brif(x, ok, &[BlockArg::Value(x)], out, &NO_ARGS);
+        self.b.switch_to_block(fast);
+        let x = self.b.ins().load(ty::I32, MEM, a, offset_of!(rt::Site, b) as i32);
+        self.b.ins().jump(ok, &[BlockArg::Value(x)]);
+        self.b.switch_to_block(ok);
+        self.addr(r)
     }
     /// Calls the Method at `target` and pushes the result.
     fn call(&mut self, target: Value, types: &[Ty], ret: Kind, args: &[Value], pc: usize) {
@@ -1040,20 +1045,9 @@ impl Tr<'_> {
 
     /// Puts the callee's code in place of a call of `m`, if that is known
     /// and worth it.
-    fn try_inline(&mut self, op: u8, m: Option<M>, args: &[Value], pc: usize) -> bool {
-        let Some(mut m) = m else { return false };
-        let mut certain = true;
-        match op {
-            0xb7 => m = rt::special_target(self.body.k, m),
-            0xb6 if !inline::is_final(m) => {
-                if m.vtable_index == NO_VTABLE || m.overridden {
-                    return false;
-                }
-                certain = false;
-            }
-            0xb6 | 0xb8 => {}
-            _ => return false,
-        }
+    fn try_inline(&mut self, op: u8, cp: u16, m: M, args: &[Value], pc: usize) -> bool {
+        let at = &self.body.code[pc] as *const u8;
+        let Some((m, guard)) = inline::target(op, m, self.body.k, at) else { return false };
         let depth = self.outer.len() + 1;
         let recursive = m == self.body.m || self.outer.iter().any(|b| b.m == m);
         if recursive || self.scopes.len() + 1 >= MAX_SCOPES || !inline::is_worth(m, depth, self.inlined) {
@@ -1064,25 +1058,28 @@ impl Tr<'_> {
         }
         self.inlined += m.code.len();
         vm().jit.stats.inlined += 1;
-        if certain {
-            if let Some(v) = self.inline_body(m, args, pc) {
-                self.push(Ty::of(m.ret), v);
+        let (got, want) = match guard {
+            Guard::Nothing => {
+                if let Some(v) = self.inline_body(m, args, pc) {
+                    self.push(Ty::of(m.ret), v);
+                }
+                return true;
             }
-            return true;
-        }
-        // A class loaded later may override it: compare with the receiver's
-        // vtable entry.
+            Guard::Vtable(i) => {
+                let rk = self.klass_of(args[0]);
+                (self.field32(rk, VTABLE + 4 * i as usize), m.0)
+            }
+            Guard::Class(k) => (self.klass_of(args[0]), k.0),
+        };
         vm().jit.stats.guarded += 1;
-        let rk = self.klass_of(args[0]);
-        let actual = self.field32(rk, VTABLE + 4 * m.vtable_index as usize);
-        let same = self.b.ins().icmp_imm_s(IntCC::Equal, actual, m.0 as i32 as i64);
+        let same = self.b.ins().icmp_imm_s(IntCC::Equal, got, want as i32 as i64);
         let (fast, slow, done) = (self.b.create_block(), self.cold_block(), self.b.create_block());
         let t = Ty::of(m.ret);
         let r = (m.ret != Kind::Void).then(|| self.b.append_block_param(done, t.ir()));
         self.b.ins().brif(same, fast, &NO_ARGS, slow, &NO_ARGS);
 
         self.b.switch_to_block(slow);
-        let target = self.addr(actual);
+        let target = if matches!(guard, Guard::Class(_)) { self.dispatch(cp, args[0], pc) } else { self.addr(got) };
         self.call(target, &arg_types(m), m.ret, args, pc);
         let v = r.map(|_| BlockArg::Value(self.pop()));
         self.b.ins().jump(done, v.as_slice());
