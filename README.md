@@ -30,14 +30,14 @@ that gets hot inside one long call moves to compiled code in the middle of it
 (on-stack replacement).
 
 The mix matters. Most methods run a few times only: the GTNH server loads
-400,000 methods, and compiling the hot ones, 18,000 after some time in game,
-takes 6 seconds in total.
+400,000 methods, and compiling the hot ones, 16,000 after some time in game,
+takes 11 seconds in total.
 See the measurements below for compiling everything or nothing instead.
 
 Options: `-Xint` only interprets, `-Xcomp` compiles every method on its first
 call, `-XX:CompileThreshold=<n>` changes the 1000, and `-verbose:jit` reports
-what was compiled. There is one compiler tier and no speculative
-optimization, so nothing ever has to be deoptimized.
+what was compiled. There is one compiler tier, and code checks its
+guesses where it relies on them, so nothing ever has to be deoptimized.
 
 - **Values** are 64-bit slots in the interpreter and machine registers in
   compiled code. References are 32-bit addresses in both.
@@ -51,10 +51,12 @@ optimization, so nothing ever has to be deoptimized.
   finds out when a collection happens, so interpreting costs nothing extra.
   The same analysis tells compiled code what it finds when it takes over a
   loop.
-- **Inlining** (`src/inline.rs`): the code of getters, setters and other short
-  methods without branches that cannot throw replaces calls of them. If a
-  subclass could still override the method, the code first compares the
-  receiver's vtable entry, and makes the call if it differs.
+- **Inlining** (`src/inline.rs`): the code of small methods, and of medium
+  ones that are hot, replaces calls of them, up to four calls deep. The
+  interpreter notes which class each virtual or interface call meets, and the
+  compiled code compares the receiver with that; if it differs, it makes the
+  call. One machine frame then stands for several Java methods, and a table
+  per compiled method lets stack traces show them all.
 - `Math.sqrt`, `abs`, `min` and `max` compile to instructions.
 
 ## Memory
@@ -94,17 +96,20 @@ cannot keep up. HotSpot is 8u with default options.
 
 | | startup | CPU used by then | exploring | tick | peak RSS |
 |---|---|---|---|---|---|
-| **default** (interpret, then compile) | **85 s** | 84 s | 57 s | 8.7 ms | 2.4 GB |
-| default without inlining (`-XX:-Inline`) | 87 s | 87 s | 62 s | 8.5 ms | 2.4 GB |
+| **default** (interpret, then compile) | **78 s** | 78 s | 51 s | 6.8 ms | 2.3 GB |
+| the same with only getters and the like inlined | 82 s | 81 s | 58 s | 7.4 ms | 2.4 GB |
+| the same without inlining (`-XX:-Inline`) | 87 s | 87 s | 62 s | 8.5 ms | 2.4 GB |
 | compile everything (`-Xcomp`) | 167 s | 167 s | 65 s | 8.7 ms | 3.0 GB |
 | only interpret (`-Xint`) | 668 s | 668 s | 519 s | 219 ms | 2.3 GB |
 | the Zig interpreter (`main`) | 457 s | 458 s | 383 s | 125 ms | 2.4 GB |
 | HotSpot | 109 s | 191 s | 32 s | 3.9 ms | 3.5 GB |
 
-The first two rows are means of four runs, made side by side; HotSpot's is of
-two and the others are single runs without inlining. Ticks of the same build
-vary from 7.0 to 9.0 ms between runs, so the first three rows do not differ
-there. Inlining takes 11% off the CPU time of exploring and 3% off startup.
+The first two rows are means of four runs, made side by side, and the third of
+four earlier ones; HotSpot's is of two, and the others are single runs without
+inlining. Ticks of the same build vary by 1 to 2 ms between runs, so small
+differences there mean little. Exploring mostly waits: the pack's Hodgepodge
+mod generates terrain for 20 ms of each 50 ms tick only (`chunkGenBudgetMs`),
+so a faster VM needs fewer ticks for it.
 Thresholds of 300, 1000 and 3000 calls make no difference beyond noise (82 to
 90 s). Cranelift's single-pass register
 allocator compiles faster but costs 30 s of startup and half the speed in
@@ -115,10 +120,10 @@ Small programs, wall time and peak RSS, 4 cores:
 | | jvm8 | Zig interpreter | HotSpot |
 |---|---|---|---|
 | Hello | 11 ms, 15 MB | 12 ms, 13 MB | 81 ms, 25 MB |
-| `tests/Bench.java` | 106 ms, 30 MB | 331 ms, 26 MB | 389 ms, 66 MB |
-| ASM transforming 1500 classes | 0.52 s, 63 MB | 1.96 s, 68 MB | 0.50 s, 235 MB |
-| the same four times | 1.35 s, 80 MB | 7.51 s, 68 MB | 1.02 s, 367 MB |
-| allocation (GcBench, 114 MB live) | 1.38 s, 168 MB | 6.39 s, 157 MB | 1.41 s, 424 MB |
+| `tests/Bench.java` | 101 ms, 31 MB | 331 ms, 26 MB | 389 ms, 66 MB |
+| ASM transforming 1500 classes | 0.56 s, 64 MB | 1.96 s, 68 MB | 0.50 s, 235 MB |
+| the same four times | 1.25 s, 80 MB | 7.51 s, 68 MB | 1.02 s, 367 MB |
+| allocation (GcBench, 114 MB live) | 1.17 s, 168 MB | 6.39 s, 157 MB | 1.41 s, 424 MB |
 
 ## Limits
 
