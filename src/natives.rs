@@ -208,7 +208,12 @@ const ENTRIES: &[Entry] = &[
     ("java/lang/StrictMath.hypot(DD)D", |_, a| Ok(a.d(0).hypot(a.d(1)).v())),
     // java.lang.Thread
     ("java/lang/Thread.setPriority0(I)V", NOOP),
-    ("java/lang/Thread.setNativeName(Ljava/lang/String;)V", NOOP),
+    ("java/lang/Thread.setNativeName(Ljava/lang/String;)V", |t, a| {
+        if t.java_thread == a.r(0) {
+            crate::threads::name_os_thread(&text(a.r(1)));
+        }
+        Ok(0)
+    }),
     // java.lang.Throwable
     ("java/lang/Throwable.fillInStackTrace(I)Ljava/lang/Throwable;", fill_in_stack_trace),
     ("java/lang/Throwable.getStackTraceDepth()I", |_, a| {

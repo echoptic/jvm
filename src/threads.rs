@@ -31,6 +31,13 @@ impl Gil {
     }
     pub fn lock(&self) {
         let ticket = self.next.fetch_add(1, Relaxed);
+        if self.serving.load(Acquire) != ticket {
+            self.wait_for_turn(ticket);
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn wait_for_turn(&self, ticket: u32) {
         loop {
             let s = self.serving.load(Acquire);
             if s == ticket {
@@ -389,6 +396,7 @@ fn start0(_: T, a: Args) -> R<u64> {
 fn thread_main(mut t: T, size: usize) {
     set_native_stack(t, size);
     acquire(t);
+    name_os_thread(&thread_name(t));
     let jt = t.java_thread;
     if call_virtual(jt, b"run", b"()V", &[jt.v()]).is_err() {
         dispatch_uncaught(t);
@@ -548,6 +556,14 @@ fn dump_threads(t: T, a: Args) -> R<u64> {
         res.get().set_elem(i, arr);
     }
     Ok(res.get().v())
+}
+
+/// Names the calling OS thread, for debuggers and profilers.
+pub fn name_os_thread(name: &str) {
+    let mut b = [0u8; 16];
+    let n = name.floor_char_boundary(15);
+    b[..n].copy_from_slice(&name.as_bytes()[..n]);
+    unsafe { libc::prctl(libc::PR_SET_NAME, b.as_ptr()) };
 }
 
 pub fn thread_name(t: T) -> String {
