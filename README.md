@@ -30,13 +30,20 @@ that gets hot inside one long call moves to compiled code in the middle of it
 (on-stack replacement).
 
 The mix matters. Most methods run a few times only: the GTNH server loads
-400,000 methods, and compiling the hot ones, 16,000 after some time in game,
-takes 11 seconds in total.
+400,000 methods, of which 18,000 are hot after some time in game.
 See the measurements below for compiling everything or nothing instead.
 
+Compiling happens **in the background**. The thread that finds a method hot
+turns it into Cranelift IR, because that reads the VM's data, and hands it to
+a compiler thread, which does the larger part of the work, three quarters of
+it on the GTNH server. The method stays interpreted until its code is ready.
+At most 8 methods wait at a time, to save memory; others ask again a little
+later. With only one processor, and for `-Xcomp`, the calling thread does it
+all.
+
 Options: `-Xint` only interprets, `-Xcomp` compiles every method on its first
-call, `-XX:CompileThreshold=<n>` changes the 1000, and `-verbose:jit` reports
-what was compiled. There is one compiler tier, and code checks its
+call, `-XX:CompileThreshold=<n>` changes the 1000, `-Xbatch` turns off
+compiling in the background, and `-verbose:jit` reports what was compiled. There is one compiler tier, and code checks its
 guesses where it relies on them, so nothing ever has to be deoptimized.
 
 - **Values** are 64-bit slots in the interpreter and machine registers in
@@ -96,7 +103,20 @@ cannot keep up. HotSpot is 8u with default options.
 
 | | startup | CPU used by then | exploring | tick | peak RSS |
 |---|---|---|---|---|---|
-| **default** (interpret, then compile) | **78 s** | 78 s | 51 s | 6.8 ms | 2.3 GB |
+| **default** | **88 s** | 94 s | 58 s | 10.5 ms | 2.4 GB |
+| compile on the calling thread (`-Xbatch`) | 92 s | 92 s | 59 s | 10.2 ms | 2.4 GB |
+| HotSpot | 120 s | 201 s | 37 s | 7.7 ms | 3.5 GB |
+
+The first two rows are means of four runs, made side by side; HotSpot's is of
+two. Startup was 3.5 to 5.8 s shorter in each of the four pairs. The other
+differences between the two, except for the CPU time, are within the noise.
+
+These are earlier measurements, all without compiling in the background. The
+machine was 10 to 15% faster then, so compare them only with each other:
+
+| | startup | CPU used by then | exploring | tick | peak RSS |
+|---|---|---|---|---|---|
+| interpret, then compile (now `-Xbatch`) | **78 s** | 78 s | 51 s | 6.8 ms | 2.3 GB |
 | the same with only getters and the like inlined | 82 s | 81 s | 58 s | 7.4 ms | 2.4 GB |
 | the same without inlining (`-XX:-Inline`) | 87 s | 87 s | 62 s | 8.5 ms | 2.4 GB |
 | compile everything (`-Xcomp`) | 167 s | 167 s | 65 s | 8.7 ms | 3.0 GB |
@@ -115,14 +135,15 @@ Thresholds of 300, 1000 and 3000 calls make no difference beyond noise (82 to
 allocator compiles faster but costs 30 s of startup and half the speed in
 game; its `speed` optimization level gains nothing measurable.
 
-Small programs, wall time and peak RSS, 4 cores:
+Small programs, wall time and peak RSS, 4 cores. Compiling on the calling
+thread, the two ASM rows take 0.56 s, 64 MB and 1.29 s, 80 MB.
 
 | | jvm8 | Zig interpreter | HotSpot |
 |---|---|---|---|
 | Hello | 11 ms, 15 MB | 12 ms, 13 MB | 81 ms, 25 MB |
 | `tests/Bench.java` | 101 ms, 31 MB | 331 ms, 26 MB | 389 ms, 66 MB |
-| ASM transforming 1500 classes | 0.56 s, 64 MB | 1.96 s, 68 MB | 0.50 s, 235 MB |
-| the same four times | 1.25 s, 80 MB | 7.51 s, 68 MB | 1.02 s, 367 MB |
+| ASM transforming 1500 classes | 0.44 s, 69 MB | 1.96 s, 68 MB | 0.50 s, 235 MB |
+| the same four times | 1.15 s, 86 MB | 7.51 s, 68 MB | 1.02 s, 367 MB |
 | allocation (GcBench, 114 MB live) | 1.17 s, 168 MB | 6.39 s, 157 MB | 1.41 s, 424 MB |
 
 ## Limits
@@ -145,7 +166,7 @@ Small programs, wall time and peak RSS, 4 cores:
 | `src/interp.rs` | the interpreter, and calls between it and compiled code |
 | `src/translate.rs` | bytecode to Cranelift IR |
 | `src/inline.rs` | which methods can replace their calls |
-| `src/jit.rs` | running Cranelift, installing code, entry stubs, native method wrappers |
+| `src/jit.rs` | running Cranelift, in the background or not, installing code, entry stubs, native method wrappers |
 | `src/rt.rs` | runtime functions compiled code calls |
 | `src/flow.rs` | types of an interpreted frame's slots |
 | `src/stack.rs` | walking both kinds of frames, for the GC and stack traces |
