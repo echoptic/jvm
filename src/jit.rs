@@ -41,12 +41,18 @@ pub struct Jit {
     /// JVM_PERFMAP: /tmp/perf-<pid>.map, where `perf` looks up symbols.
     perf_map: Option<std::fs::File>,
     pub verbose: bool,
+    /// See inline.rs.
+    pub inlining: bool,
 }
 
 #[derive(Default)]
 pub struct Stats {
     pub methods: usize,
     pub loops: usize,
+    /// Calls that the callee's code replaced, and those of them that test
+    /// for overriding.
+    pub inlined: usize,
+    pub guarded: usize,
     pub bytecodes: usize,
     pub code_bytes: usize,
     pub build_ns: u64,
@@ -92,6 +98,7 @@ impl Jit {
             log: std::env::var_os("JVM_LOGJIT").is_some(),
             perf_map: std::env::var_os("JVM_PERFMAP").and_then(|_| std::fs::File::create(format!("/tmp/perf-{}.map", std::process::id())).ok()),
             verbose: false,
+            inlining: true,
         }
     }
 }

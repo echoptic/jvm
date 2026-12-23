@@ -16,6 +16,7 @@ pub struct Config {
     pub verbose_jit: bool,
     /// See `Jit::call_limit` and `loop_limit`.
     pub thresholds: Option<(u32, u32)>,
+    pub inlining: bool,
     pub props: Vec<(String, String)>,
 }
 impl Default for Config {
@@ -30,6 +31,7 @@ impl Default for Config {
             verbose_class: false,
             verbose_jit: false,
             thresholds: None,
+            inlining: true,
             props: vec![],
         }
     }
@@ -79,6 +81,8 @@ impl Config {
                 "-verbose:gc" => self.verbose_gc = true,
                 "-verbose:class" => self.verbose_class = true,
                 "-verbose:jit" => self.verbose_jit = true,
+                "-XX:+Inline" => self.inlining = true,
+                "-XX:-Inline" => self.inlining = false,
                 "-Xint" => self.thresholds = Some((u32::MAX, u32::MAX)),
                 "-Xcomp" => self.thresholds = Some((0, 0)),
                 _ => return Err(format!("unknown option {opt}")),
@@ -114,6 +118,7 @@ pub fn run(cfg: Config, main_class: &str, args: &[String], stack: usize) -> i32 
     v.heap.verify = cfg.verify_gc;
     v.verbose_class = cfg.verbose_class;
     v.jit.verbose = cfg.verbose_jit;
+    v.jit.inlining = cfg.inlining;
     if let Some(t) = cfg.thresholds {
         (v.jit.call_limit, v.jit.loop_limit) = t;
     }
@@ -252,13 +257,15 @@ pub fn report() {
     if v.jit.verbose {
         let s = &v.jit.stats;
         eprintln!(
-            "[jit: {} of {} methods, {}K bytecode -> {}K code; {:.1} ms building IR, {:.1} ms compiling it]",
+            "[jit: {} of {} methods, {}K bytecode -> {}K code; {:.1} ms building IR, {:.1} ms compiling it; {} calls inlined, {} with a check]",
             s.methods,
             v.method_count,
             s.bytecodes / 1024,
             s.code_bytes / 1024,
             s.build_ns as f64 / 1e6,
-            s.compile_ns as f64 / 1e6
+            s.compile_ns as f64 / 1e6,
+            s.inlined,
+            s.guarded
         );
     }
 }

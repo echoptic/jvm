@@ -14,7 +14,8 @@
 use crate::arena;
 use crate::classfile::tag;
 use crate::heap::{DATA, LENGTH};
-use crate::jit::{MEM, Ty, call_helper, finalize, java_sig, loc, zero_return};
+use crate::inline;
+use crate::jit::{MEM, Ty, arg_types, call_helper, finalize, java_sig, loc, zero_return};
 use crate::rt::{self, H, HEADER_KLASS, S, site};
 use crate::types::*;
 use crate::vm::*;
@@ -58,6 +59,8 @@ struct Tr<'a> {
     /// Known not null, within the current block.
     nonnull: FxHashSet<Value>,
     consts: FxHashMap<Value, i64>,
+    /// The locals of a method whose code replaces a call (see inline.rs).
+    inlined: Option<Vec<Option<Value>>>,
     /// `this`, if local 0 is never reassigned.
     this: Option<Value>,
     /// Blocks where control goes with an exception pending, by the handlers
@@ -123,6 +126,7 @@ pub fn translate(b: FunctionBuilder, m: M, args: &[Ty], from: Option<Takeover>) 
         stack: vec![],
         nonnull: FxHashSet::default(),
         consts: FxHashMap::default(),
+        inlined: None,
         this: None,
         landings: FxHashMap::default(),
         landing_work: vec![],
@@ -334,12 +338,19 @@ impl Tr<'_> {
         })
     }
     fn set_local(&mut self, i: u16, t: Ty, v: Value) {
+        if let Some(l) = &mut self.inlined {
+            l[i as usize] = Some(v);
+            return;
+        }
         if t != Ty::Ret {
             let x = Self::var(&mut self.locals, &mut self.b, i, t);
             self.b.def_var(x, v);
         }
     }
     fn local(&mut self, i: u16, t: Ty) -> Value {
+        if let Some(l) = &self.inlined {
+            return l[i as usize].expect("local without a value");
+        }
         if i == 0 && t == Ty::L {
             if let Some(v) = self.this {
                 return v;
@@ -886,6 +897,9 @@ impl Tr<'_> {
                 return;
             }
         }
+        if self.try_inline(op, m, &args, pc) {
+            return;
+        }
         // `target`: the Method to run.
         let target = match (op, m) {
             (0xb8, Some(m)) if m.klass.state == State::Initialized => self.b.ins().iconst(ty::I64, m.0 as i64),
@@ -902,7 +916,7 @@ impl Tr<'_> {
                 self.null_check(args[0], pc);
                 self.addr(v)
             }
-            (0xb6, Some(m)) if m.flags.is_final() || m.flags.is_private() || m.klass.flags.is_final() || m.poly != Poly::None => {
+            (0xb6, Some(m)) if inline::is_final(m) => {
                 self.null_check(args[0], pc);
                 self.b.ins().iconst(ty::I64, m.0 as i64)
             }
@@ -934,9 +948,13 @@ impl Tr<'_> {
                 self.addr(r)
             }
         };
-        let sig = self.b.import_signature(java_sig(&types, ret));
+        self.call(target, &types, ret, &args, pc);
+    }
+    /// Calls the Method at `target` and pushes the result.
+    fn call(&mut self, target: Value, types: &[Ty], ret: Kind, args: &[Value], pc: usize) {
+        let sig = self.b.import_signature(java_sig(types, ret));
         let entry = self.b.ins().load(ty::I64, MEM, target, offset_of!(Method, entry) as i32);
-        let c = self.b.ins().call_indirect(sig, entry, &args);
+        let c = self.b.ins().call_indirect(sig, entry, args);
         let r = self.b.inst_results(c).first().copied();
         if let (Kind::Ref, Some(r)) = (ret, r) {
             self.b.declare_value_needs_stack_map(r);
@@ -945,6 +963,103 @@ impl Tr<'_> {
         if let Some(r) = r {
             self.push(Ty::of(ret), r);
         }
+    }
+
+    /// Puts the callee's code in place of a call of `m`, if that is known
+    /// and simple enough.
+    fn try_inline(&mut self, op: u8, m: Option<M>, args: &[Value], pc: usize) -> bool {
+        let Some(mut m) = m else { return false };
+        let mut certain = true;
+        match op {
+            0xb7 => m = rt::special_target(self.k, m),
+            0xb6 if !inline::is_final(m) => {
+                if m.vtable_index == NO_VTABLE || m.overridden {
+                    return false;
+                }
+                certain = false;
+            }
+            0xb6 | 0xb8 => {}
+            _ => return false,
+        }
+        // Static getters, as javac makes for inner classes, need an
+        // argument that is not null; the real one throws otherwise.
+        let mut check_null = false;
+        if op != 0xb8 {
+            if !inline::is_leaf(m, true) {
+                return false;
+            }
+            self.null_check(args[0], pc);
+        } else if !inline::is_leaf(m, false) {
+            if !m.desc.get().starts_with(b"(L") || !inline::is_leaf(m, true) {
+                return false;
+            }
+            check_null = Some(args[0]) != self.this && self.nonnull.insert(args[0]);
+            certain = !check_null;
+        }
+        vm().jit.stats.inlined += 1;
+        if certain {
+            if let Some(v) = self.inline_body(m, args) {
+                self.push(Ty::of(m.ret), v);
+            }
+            return true;
+        }
+        vm().jit.stats.guarded += 1;
+        let (actual, same) = if check_null {
+            (self.b.ins().iconst(ty::I32, m.0 as i64), args[0])
+        } else {
+            // A class loaded later may override it: compare with the
+            // receiver's vtable entry.
+            let rk = self.klass_of(args[0]);
+            let actual = self.field32(rk, VTABLE + 4 * m.vtable_index as usize);
+            (actual, self.b.ins().icmp_imm_s(IntCC::Equal, actual, m.0 as i32 as i64))
+        };
+        let (fast, slow, done) = (self.b.create_block(), self.cold_block(), self.b.create_block());
+        let t = Ty::of(m.ret);
+        let r = (m.ret != Kind::Void).then(|| self.b.append_block_param(done, t.ir()));
+        self.b.ins().brif(same, fast, &NO_ARGS, slow, &NO_ARGS);
+
+        self.b.switch_to_block(slow);
+        let target = self.addr(actual);
+        self.call(target, &arg_types(m), m.ret, args, pc);
+        let v = r.map(|_| BlockArg::Value(self.pop()));
+        self.b.ins().jump(done, v.as_slice());
+
+        self.b.switch_to_block(fast);
+        let v = self.inline_body(m, args).map(BlockArg::Value);
+        self.b.ins().jump(done, v.as_slice());
+
+        self.b.switch_to_block(done);
+        if let Some(r) = r {
+            if t == Ty::L { self.push_ref(r) } else { self.push(t, r) }
+        }
+        true
+    }
+    /// The code of `m`, for which `inline::is_leaf` holds. Its instructions
+    /// keep the location of the call.
+    fn inline_body(&mut self, m: M, args: &[Value]) -> Option<Value> {
+        let mut locals = vec![None; m.max_locals as usize + 1];
+        let mut i = 0;
+        for (&v, t) in args.iter().zip(arg_types(m)) {
+            locals[i] = Some(v);
+            i += 1 + t.wide() as usize;
+        }
+        let code: &'static [u8] = &m.get().code;
+        let k = std::mem::replace(&mut self.k, m.klass);
+        let outer = std::mem::replace(&mut self.code, code);
+        let locals = self.inlined.replace(locals);
+        let stack = std::mem::take(&mut self.stack);
+        let mut pc = 0;
+        while !(0xac..=0xb1).contains(&code[pc]) {
+            let next = pc + instr_len(code, pc);
+            self.instruction(code[pc], pc, next);
+            pc = next;
+        }
+        let v = if code[pc] == 0xb1 { None } else { Some(self.pop()) };
+        self.stack = stack;
+        self.inlined = locals;
+        self.code = outer;
+        self.k = k;
+        v
     }
 
     /// Static methods that are a machine instruction or two.

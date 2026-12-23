@@ -242,6 +242,8 @@ pub struct Method {
     pub poly: Poly,
     /// @LambdaForm$Hidden: left out of stack traces and caller lookups.
     pub hidden: bool,
+    /// Some loaded subclass has its own version.
+    pub overridden: bool,
     pub max_stack: u16,
     pub max_locals: u16,
     pub code: MetaBox<[u8]>,
@@ -865,6 +867,7 @@ fn define_inner(cf: ClassFile, loader: u32, name: Str) -> Result<K, LoadErr> {
     let methods = create_methods(&k, cf.methods);
 
     let mut vt: Vec<M> = if super_.is_null() { vec![] } else { super_.vtable().to_vec() };
+    let inherited = vt.len();
     if !k.flags.is_interface() {
         for m in methods.iter_mut() {
             if m.flags.is_static() || m.flags.is_private() || m.name == vm().n.init || m.name == vm().n.clinit {
@@ -878,6 +881,9 @@ fn define_inner(cf: ClassFile, loader: u32, name: Str) -> Result<K, LoadErr> {
                     vt.len() - 1
                 }
             };
+            if i < inherited {
+                vt[i].overridden = true;
+            }
             vt[i] = p;
             m.vtable_index = i as u16;
         }
@@ -1007,6 +1013,7 @@ pub fn blank_method(name: Str, desc: Str, flags: Flags) -> Method {
         tier: Tier::New,
         poly: Poly::None,
         hidden: false,
+        overridden: false,
         max_stack: 0,
         max_locals: 0,
         code: arena::copy(&[]),
