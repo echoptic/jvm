@@ -85,7 +85,6 @@ pub struct Klass {
     pub fields: &'static mut [Field],
     pub methods: &'static mut [Method],
     /// Addresses of static reference fields.
-    pub static_refs: MetaBox<[u32]>,
     pub init_thread: T,
     pub source_file: Str,
     pub bootstrap_methods: Vec<BootstrapMethod>,
@@ -123,9 +122,12 @@ impl Field {
     pub fn is_static(&self) -> bool {
         self.flags.is_static()
     }
-    /// The raw 8-byte slot of a static field.
-    pub fn slot(&self) -> *mut u64 {
-        self.offset as usize as *mut u64
+    /// A static field's value, as a raw 8-byte slot.
+    pub fn value(&self) -> u64 {
+        unsafe { crate::interp::load(self.kind, self.offset as usize as *const u8) }
+    }
+    pub fn set_value(&self, v: u64) {
+        unsafe { crate::interp::store(self.kind, self.offset as usize as *mut u8, v) }
     }
 }
 
@@ -350,11 +352,15 @@ pub struct Vm {
     pub method_count: usize,
     /// Fixed cells holding references the VM or compiled code keeps.
     pub cells: Cells,
+    /// Classes that got a mirror or protection domain since the last
+    /// collection.
+    pub new_mirrors: Vec<K>,
     pub intern_map: FxHashMap<Str, P<Ref>>,
     pub dispatch_cache: FxHashMap<(K, M), M>,
     /// The interpreter's direct-mapped front of `dispatch_cache`.
     pub dispatches: Box<[Dispatch; DISPATCHES]>,
     pub receivers: crate::inline::Receivers,
+    pub notes: crate::inline::Notes,
     /// Which slots of an interpreted frame are references, by method and
     /// bytecode index.
     pub slot_maps: FxHashMap<(M, u16), Box<[u32]>>,
@@ -389,17 +395,19 @@ pub struct Vm {
     pub jit: crate::jit::Jit,
 }
 
-/// GC root cells at fixed addresses, allocated in chunks.
+/// GC root cells at fixed addresses, static fields among them, allocated in
+/// chunks: every collection looks at them all.
 #[derive(Default)]
 pub struct Cells {
-    chunks: Vec<P<[Ref; 256]>>,
+    chunks: Vec<P<[Ref; CELLS]>>,
     used: usize,
 }
+const CELLS: usize = 256;
 /// A permanent root cell holding `r`.
 pub fn new_cell(r: Ref) -> P<Ref> {
     let c = &mut vm().cells;
-    if c.chunks.is_empty() || c.used == 256 {
-        c.chunks.push(arena::alloc([Ref::NULL; 256]));
+    if c.chunks.is_empty() || c.used == CELLS {
+        c.chunks.push(arena::alloc([Ref::NULL; CELLS]));
         c.used = 0;
     }
     let mut chunk = *c.chunks.last().unwrap();
@@ -469,10 +477,12 @@ pub fn create(o: &Options) {
         loaders: vec![Ref::NULL],
         method_count: 0,
         cells: Cells::default(),
+        new_mirrors: vec![],
         intern_map: FxHashMap::default(),
         dispatch_cache: FxHashMap::default(),
         dispatches: Box::new([NO_DISPATCH; DISPATCHES]),
         receivers: Default::default(),
+        notes: Default::default(),
         slot_maps: FxHashMap::default(),
         lambda_counter: 0,
         anon_counter: 0,
@@ -746,7 +756,6 @@ fn blank_klass(name: Str, shape: Shape) -> Klass {
         all_interfaces: &[],
         fields: &mut [],
         methods: &mut [],
-        static_refs: arena::copy(&[]),
         init_thread: P::NULL,
         source_file: Str::NONE,
         bootstrap_methods: vec![],
@@ -818,6 +827,7 @@ pub fn define_parsed(cf: ClassFile, loader: u32, pd: Ref) -> R<K> {
     let pd = handle(pd);
     let mut k = define_class(cf, loader).map_err(|e| load_error(e, name))?;
     k.protection_domain = pd.get();
+    vm().new_mirrors.push(k);
     Ok(k)
 }
 
@@ -885,7 +895,7 @@ fn define_inner(cf: ClassFile, loader: u32, name: Str) -> Result<K, LoadErr> {
                 }
             };
             if i < inherited {
-                vt[i].overridden = true;
+                crate::inline::set_overridden(vt[i]);
             }
             vt[i] = p;
             m.vtable_index = i as u16;
@@ -969,24 +979,21 @@ fn layout_fields(k: &mut Klass, infos: Vec<FieldInfo>) {
     k.gc_info = refs.len() as u32;
     k.ref_offsets = if !k.super_.is_null() && refs.len() == k.super_.ref_offsets.len() { k.super_.ref_offsets } else { arena::alloc_slice(refs) };
 
-    let nstatic = fields.iter().filter(|f| f.is_static()).count();
-    let mut slot = if nstatic == 0 { 0 } else { arena::alloc_bytes(8 * nstatic, 8) as u32 };
-    let mut static_refs = vec![];
     for f in fields.iter_mut().filter(|f| f.is_static()) {
-        f.offset = slot;
-        slot += 8;
         if f.kind == Kind::Ref {
-            static_refs.push(f.offset);
-        } else if f.constant_value != 0 {
+            f.offset = new_cell(Ref::NULL).0;
+            continue;
+        }
+        f.offset = arena::alloc_bytes(8, 8) as u32;
+        if f.constant_value != 0 {
             // String constants are set at initialization.
             let v = match f.kind {
                 Kind::Long | Kind::Double => k.cp.long(f.constant_value),
                 _ => k.cp.data(f.constant_value) as u64,
             };
-            unsafe { *f.slot() = v };
+            f.set_value(v);
         }
     }
-    k.static_refs = arena::copy(&static_refs);
     k.fields = arena::alloc_slice(fields);
 }
 
@@ -1394,7 +1401,7 @@ fn init_body(k: K) -> R<()> {
     for f in k.fields.iter() {
         if f.is_static() && f.constant_value != 0 && f.kind == Kind::Ref {
             let c = resolve_string(k, f.constant_value)?;
-            unsafe { *f.slot() = c.v() };
+            f.set_value(c.v());
         }
     }
     if let Some(m) = find_declared(k, vm().n.clinit, vm().n.void_desc) {
@@ -1468,6 +1475,7 @@ pub fn mirror(mut k: K) -> R<Ref> {
         r.set(vm().wk.class_vm, k.0);
         r.set_ref(vm().wk.class_loader, vm().loaders[k.loader as usize]);
         k.mirror = r;
+        vm().new_mirrors.push(k);
     }
     Ok(k.mirror)
 }
@@ -1646,7 +1654,10 @@ impl Drop for Handle {
 
 // ------------------------------------------------------------- GC roots
 
-pub fn visit_roots(f: &mut dyn FnMut(*mut u32)) {
+/// Calls `f` on every root that may refer to an object at `lo` or above:
+/// where the young generation starts, or all of the heap. Never twice on
+/// the same one.
+pub fn visit_roots(lo: u32, full: bool, mut f: impl FnMut(*mut u32)) {
     let v = vm();
     for t in v.threads.iter_mut() {
         f(&raw mut t.exception.0);
@@ -1654,23 +1665,26 @@ pub fn visit_roots(f: &mut dyn FnMut(*mut u32)) {
         for r in t.handles.iter_mut() {
             f(&raw mut r.0);
         }
-        crate::stack::visit(*t, f);
+        crate::stack::visit(*t, &mut f);
     }
     for r in v.loaders.iter_mut() {
         f(&raw mut r.0);
     }
-    for k in v.classes.iter_mut() {
+    v.new_mirrors.sort_unstable_by_key(|k| k.0);
+    v.new_mirrors.dedup();
+    let classes: &mut [K] = if full { &mut v.classes } else { &mut v.new_mirrors };
+    classes.iter_mut().for_each(|k| {
         f(&raw mut k.mirror.0);
         f(&raw mut k.protection_domain.0);
-        for &s in k.static_refs.iter() {
-            f(s as usize as *mut u32);
-        }
-    }
+    });
     let n = v.cells.chunks.len();
     for (i, c) in v.cells.chunks.iter_mut().enumerate() {
-        let used = if i + 1 == n { v.cells.used } else { 256 };
-        for r in c[..used].iter_mut() {
-            f(&raw mut r.0);
+        let used = if i + 1 == n { v.cells.used } else { CELLS };
+        for some in c[..used].chunks_mut(16) {
+            // Few are young: this skips the others many at a time.
+            if some.iter().fold(false, |any, r| any | (r.0 >= lo)) {
+                some.iter_mut().for_each(|r| f(&raw mut r.0));
+            }
         }
     }
     f(&raw mut v.oom_error.0);
@@ -1718,7 +1732,7 @@ pub fn get_static(class: &[u8], name: &[u8], desc: &[u8]) -> R<u64> {
     let k = boot_class(class)?;
     init_class(k)?;
     let f = find_field(k, intern(name), intern(desc)).ok_or_else(|| throw("java/lang/NoSuchFieldError", &Show(name).to_string()))?;
-    Ok(unsafe { *f.slot() })
+    Ok(f.value())
 }
 
 /// The class of a field descriptor as seen from a class of `loader`.
@@ -1770,6 +1784,7 @@ pub fn make_class(name: Str, near: K, ifaces: Vec<K>, fields: &'static mut [Fiel
     k.methods = methods;
     k.cp = cp;
     let p = place_klass(k, object.vtable());
+    vm().new_mirrors.push(p);
     register_class(p);
     p
 }

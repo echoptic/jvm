@@ -12,6 +12,7 @@ pub struct Config {
     pub rt: Option<String>,
     pub verbose_gc: bool,
     pub verify_gc: bool,
+    pub gc_threads: Option<usize>,
     pub verbose_class: bool,
     pub verbose_jit: bool,
     /// See `Jit::call_limit` and `loop_limit`.
@@ -30,6 +31,7 @@ impl Default for Config {
             rt: None,
             verbose_gc: false,
             verify_gc: false,
+            gc_threads: None,
             verbose_class: false,
             verbose_jit: false,
             thresholds: None,
@@ -66,6 +68,8 @@ impl Config {
             self.vm.nursery = Some(size(s).ok_or_else(bad)?);
         } else if let Some(s) = opt.strip_prefix("-Xbootclasspath:") {
             self.rt = Some(s.into());
+        } else if let Some(s) = opt.strip_prefix("-XX:ParallelGCThreads=") {
+            self.gc_threads = Some(s.parse().ok().filter(|&n| n > 0).ok_or_else(bad)?);
         } else if let Some(s) = opt.strip_prefix("-XX:CompileThreshold=") {
             let n: u32 = s.parse().map_err(|_| bad())?;
             self.thresholds = Some((n, n.saturating_mul(10)));
@@ -122,6 +126,9 @@ pub fn run(cfg: Config, main_class: &str, args: &[String], stack: usize) -> i32 
     v.thread_stack = cfg.vm.thread_stack;
     v.heap.verbose = cfg.verbose_gc;
     v.heap.verify = cfg.verify_gc;
+    if let Some(n) = cfg.gc_threads {
+        (v.heap.threads, v.heap.parallel) = (n, 0);
+    }
     v.verbose_class = cfg.verbose_class;
     v.jit.verbose = cfg.verbose_jit;
     v.jit.inlining = cfg.inlining;

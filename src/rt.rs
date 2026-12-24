@@ -79,6 +79,8 @@ helpers! {
     VerifyError verify_error(I32);
     Fmod fmod_(F64, F64) F64;
     Fmodf fmodf_(F32, F32) F32;
+    StringEquals string_equals(I32, I32) I32;
+    IdentityHash identity_hash(I32) I32;
 }
 
 /// The value, or 0 with the exception pending.
@@ -455,6 +457,13 @@ pub extern "C" fn unlock(r: Ref) {
 }
 extern "C" fn safepoint_() {
     safepoint(cur());
+}
+
+extern "C" fn string_equals(a: Ref, b: Ref) -> u32 {
+    crate::natives::string_equals(a, b) as u32
+}
+extern "C" fn identity_hash(r: Ref) -> i32 {
+    if r.is_null() { 0 } else { heap::identity_hash(r) }
 }
 
 extern "C" fn fmod_(a: f64, b: f64) -> f64 {

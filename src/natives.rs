@@ -192,7 +192,7 @@ const ENTRIES: &[Entry] = &[
     // java.lang.String, boxes
     ("java/lang/String.intern()Ljava/lang/String;", |_, a| Ok(intern_string(a.r(0)).v())),
     ("java/lang/String.hashCode()I", string_hash),
-    ("java/lang/String.equals(Ljava/lang/Object;)Z", string_equals),
+    ("java/lang/String.equals(Ljava/lang/Object;)Z", |_, a| Ok(string_equals(a.r(0), a.r(1)).v())),
     ("java/util/Arrays.copyOf([CI)[C", |_, a| copy_of(a.r(0), Kind::Char, 0, a.i(1))),
     ("java/util/Arrays.copyOf([BI)[B", |_, a| copy_of(a.r(0), Kind::Byte, 0, a.i(1))),
     ("java/util/Arrays.copyOf([II)[I", |_, a| copy_of(a.r(0), Kind::Int, 0, a.i(1))),
@@ -513,7 +513,7 @@ fn init_properties(_: T, a: Args) -> R<u64> {
 fn set_system(name: &[u8], desc: &[u8], a: Args) -> R<u64> {
     let k = boot_class(b"java/lang/System")?;
     let f = find_field(k, intern(name), intern(desc)).unwrap();
-    unsafe { *f.slot() = a.raw(0) };
+    f.set_value(a.raw(0));
     Ok(0)
 }
 
@@ -1039,10 +1039,9 @@ fn string_hash(_: T, a: Args) -> R<u64> {
     }
     Ok(h.v())
 }
-fn string_equals(_: T, a: Args) -> R<u64> {
-    let (x, y) = (a.r(0), a.r(1));
+pub fn string_equals(x: Ref, y: Ref) -> bool {
     // String is final: an equal object is exactly a String.
-    Ok((x == y || !y.is_null() && Some(y.klass()) == vm().wk.string && string_chars(x) == string_chars(y)).v())
+    x == y || !y.is_null() && Some(y.klass()) == vm().wk.string && string_chars(x) == string_chars(y)
 }
 /// One allocation and one copy, with the exceptions of the Java code.
 fn copy_of(src: Ref, kind: Kind, from: i32, len: i32) -> R<u64> {

@@ -31,6 +31,9 @@
 use crate::arena;
 use crate::types::*;
 use crate::vm::{K, Klass, cur, vm};
+use rustc_hash::FxHashMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
+use std::sync::{Condvar, Mutex};
 
 pub const MARK: u32 = 1;
 const HASH_MASK: u32 = 6;
@@ -128,11 +131,14 @@ pub fn barrier_all(obj: Ref) {
 }
 #[cold]
 pub fn remember(obj: Ref) {
+    remember_old(&mut vm().heap.remembered, obj);
+}
+fn remember_old(list: &mut Vec<Ref>, obj: Ref) {
     let h = obj.header();
     unsafe {
         if *h & MARK == 0 {
             *h |= MARK;
-            vm().heap.remembered.push(obj);
+            list.push(obj);
         }
     }
 }
@@ -152,6 +158,13 @@ pub struct Heap {
     pub top: u32,
     pub limit: u32,
     remembered: Vec<Ref>,
+    /// The side table of minor collections, all zero between them.
+    table: Vec<Block>,
+    /// What the last minor collection found alive, in bytes.
+    survived: u32,
+    /// How many threads collect more than `parallel` bytes.
+    pub threads: usize,
+    pub parallel: u32,
     pub full_requested: bool,
     pub minor_count: u32,
     pub full_count: u32,
@@ -180,6 +193,10 @@ impl Heap {
             top: start,
             limit: start,
             remembered: vec![],
+            table: vec![],
+            threads: std::thread::available_parallelism().map_or(1, |n| n.get().min(4)),
+            survived: 0,
+            parallel: 24 << 20,
             full_requested: false,
             minor_count: 0,
             full_count: 0,
@@ -276,85 +293,278 @@ pub fn identity_hash(r: Ref) -> i32 {
 
 const BLOCK: u32 = 256;
 
-#[derive(Clone, Copy)]
+/// 64 words of the collected part of the heap.
+#[derive(Default)]
+#[repr(C)]
 struct Block {
-    base: u32,
-    live: u64,
-    grew: u64,
+    /// Where its live words go. Bit 0: some objects here grow (see
+    /// `Collector::grew`).
+    base: AtomicU32,
+    /// A bitmap of the live words.
+    live: [AtomicU32; 2],
 }
+impl Block {
+    #[inline(always)]
+    fn live(&self) -> u64 {
+        // Nobody writes while this is of interest.
+        unsafe { (self.live.as_ptr() as *const u64).read_unaligned() }
+    }
+}
+
+/// A piece of the collected part that one thread works on at a time. What
+/// it knows of are the live objects that start there.
+struct Chunk {
+    /// The first one, or NONE.
+    first: AtomicU32,
+    /// Where the last one ends.
+    end: AtomicU32,
+    moved: AtomicBool,
+}
+const NONE: u32 = u32::MAX;
 
 pub struct Collector {
     lo: u32,
     top: u32,
     blocks: Vec<Block>,
+    chunks: Vec<Chunk>,
+    chunk_shift: u32,
+    /// Hashed objects that move need one more word to keep the hash, which
+    /// came from their address: for some blocks, the first words of such.
+    grew: FxHashMap<u32, u64>,
+    /// Objects from here on stay young...
+    young_from: u32,
+    /// ...and will be from here on.
+    young: u32,
+}
+
+/// A thread's part in marking.
+struct Marker<'a> {
+    c: &'a Collector,
+    /// Found, but not looked at.
     stack: Vec<u32>,
     hashed: Vec<u32>,
 }
 
+/// What marking threads have to spare for others.
+struct Pool {
+    state: Mutex<Spare>,
+    wake: Condvar,
+    /// Threads that wait for work.
+    hungry: AtomicUsize,
+}
+struct Spare {
+    stacks: Vec<Vec<u32>>,
+    idle: usize,
+    threads: usize,
+}
+impl Pool {
+    fn give(&self, stack: Vec<u32>) {
+        self.state.lock().unwrap().stacks.push(stack);
+        self.wake.notify_one();
+    }
+    /// None: nobody has anything left.
+    fn take(&self) -> Option<Vec<u32>> {
+        let mut s = self.state.lock().unwrap();
+        s.idle += 1;
+        loop {
+            if let Some(stack) = s.stacks.pop() {
+                s.idle -= 1;
+                self.hungry.store(s.idle, Relaxed);
+                return Some(stack);
+            }
+            if s.idle == s.threads {
+                self.wake.notify_all();
+                return None;
+            }
+            self.hungry.store(s.idle, Relaxed);
+            s = self.wake.wait(s).unwrap();
+        }
+    }
+}
+
+/// Runs `work` on this thread and up to `n` - 1 more; `missing` for each one
+/// that the system refuses.
+fn on_threads(n: usize, work: impl Fn() + Sync, missing: impl Fn()) {
+    std::thread::scope(|s| {
+        for _ in 1..n {
+            if std::thread::Builder::new().name("GC".into()).spawn_scoped(s, &work).is_err() {
+                missing();
+            }
+        }
+        work();
+    });
+}
+/// Calls `f` with each of 0..n, started in that order, on `threads` threads.
+fn share_out(threads: usize, n: usize, f: impl Fn(usize) + Sync) {
+    let next = AtomicUsize::new(0);
+    let work = || {
+        loop {
+            let i = next.fetch_add(1, Relaxed);
+            if i >= n {
+                return;
+            }
+            f(i);
+        }
+    };
+    if threads == 1 { work() } else { on_threads(threads, work, || ()) }
+}
+
+/// Methods that are compiled twice, once to count bits with the instruction
+/// for that. Not every x86-64 processor has it, and doing without takes much
+/// longer.
+macro_rules! counting {
+    ($($name:ident = $body:ident($($a:ident: $t:ty),*) $(-> $r:ty)?;)*) => {
+        impl Collector {
+            $(fn $name(&self, $($a: $t),*) $(-> $r)? {
+                #[cfg(target_arch = "x86_64")]
+                {
+                    #[target_feature(enable = "popcnt")]
+                    fn with_popcnt(c: &Collector, $($a: $t),*) $(-> $r)? {
+                        c.$body($($a),*)
+                    }
+                    if std::arch::is_x86_feature_detected!("popcnt") {
+                        return unsafe { with_popcnt(self, $($a),*) };
+                    }
+                }
+                self.$body($($a),*)
+            })*
+        }
+    };
+}
+counting! {
+    update_roots = update_roots_(slots: &[usize]);
+    update_old = update_old_(list: &[Ref]) -> Vec<Ref>;
+    update_chunk = update_chunk_(i: usize) -> Vec<Ref>;
+    move_chunk = move_chunk_(i: usize, moves: &[(u32, u32)]);
+}
+
 #[inline(always)]
-fn prefetch(a: u32) {
+fn prefetch(a: usize) {
     #[cfg(target_arch = "x86_64")]
     unsafe {
-        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(a as usize as *const i8)
+        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(a as *const i8)
     };
     #[cfg(not(target_arch = "x86_64"))]
     let _ = a;
 }
 
-/// Calls `f` on every reference slot of the object at `a`.
+/// What to do with a reference slot. A trait, as closures do not get compiled
+/// for the same processor as the code around them.
+trait Visitor {
+    fn slot(&mut self, s: *mut u32);
+}
+
+/// Shows `v` every reference slot of the object at `a`.
 #[inline(always)]
-fn visit_refs(a: u32, mut f: impl FnMut(*mut u32)) {
+fn visit_refs(a: u32, v: &mut impl Visitor) {
     let k = Ref(a).klass();
     let info = k.gc_info;
     if info & GC_ARRAY != 0 {
         if info & GC_REF_ARRAY != 0 {
             let p = (a + DATA) as usize as *mut u32;
             for i in 0..Ref(a).len() {
-                f(unsafe { p.add(i) });
+                v.slot(unsafe { p.add(i) });
             }
         }
         return;
     }
     for &off in k.get().ref_offsets.iter() {
-        f((a + off as u32) as usize as *mut u32);
+        v.slot((a + off as u32) as usize as *mut u32);
     }
 }
 
-impl Collector {
+impl Visitor for Marker<'_> {
     #[inline(always)]
-    fn mark(&mut self, slot: *mut u32) {
+    fn slot(&mut self, slot: *mut u32) {
         let r = unsafe { *slot };
-        if r < self.lo {
+        if r < self.c.lo {
             return; // null, or old during a minor collection
         }
         if cfg!(debug_assertions) {
             self.check(slot, r);
         }
-        prefetch(r);
+        prefetch(r as usize);
         self.stack.push(r);
     }
+}
 
+/// Points references at their objects' new homes.
+struct Updater<'a> {
+    c: &'a Collector,
+    /// The next ones, whose blocks are on their way from memory.
+    ring: [*mut u32; 16],
+    n: usize,
+    /// Did it see a reference to an object that stays young?
+    young: bool,
+}
+impl Visitor for Updater<'_> {
+    #[inline(always)]
+    fn slot(&mut self, slot: *mut u32) {
+        let r = unsafe { *slot };
+        if r < self.c.lo {
+            return;
+        }
+        self.young |= r >= self.c.young_from;
+        prefetch(&raw const self.c.blocks[((r - self.c.lo) / BLOCK) as usize] as usize);
+        let first = std::mem::replace(&mut self.ring[self.n % 16], slot);
+        self.n += 1;
+        self.c.update(first);
+    }
+}
+impl Updater<'_> {
+    #[inline(always)]
+    fn finish(&mut self) {
+        for slot in std::mem::replace(&mut self.ring, [std::ptr::null_mut(); 16]) {
+            self.c.update(slot);
+        }
+    }
+}
+
+/// The live objects of a chunk: address, header and size.
+struct Objects<'a> {
+    c: &'a Collector,
+    at: u32,
+    limit: u32,
+}
+impl Iterator for Objects<'_> {
+    type Item = (u32, u32, u32);
+    #[inline(always)]
+    fn next(&mut self) -> Option<(u32, u32, u32)> {
+        let a = if self.at == NONE { NONE } else { self.c.next_live(self.at) };
+        if a >= self.limit {
+            return None;
+        }
+        let hd = unsafe { *Ref(a).header() };
+        let size = size_of_object(a, hd);
+        self.at = a + size;
+        Some((a, hd, size))
+    }
+}
+
+impl Marker<'_> {
     fn check(&self, slot: *mut u32, r: u32) {
-        if r & 3 == 0 && r < self.top {
+        if r & 3 == 0 && r < self.c.top {
             let k = Ref(r).klass();
             if k.0 as usize >= arena::META_START && k.magic == crate::vm::KLASS_MAGIC {
                 return;
             }
         }
-        panic!("GC: slot {slot:?} holds bad ref {r:#x} (top {:#x})", self.top);
+        panic!("GC: slot {slot:?} holds bad ref {r:#x} (top {:#x})", self.c.top);
     }
 
     /// Mark everything reachable from the gray stack. Popped objects pass
     /// through a small FIFO, so each header was prefetched a few objects
-    /// before it is examined.
-    fn drain(&mut self) {
+    /// before it is examined. With a pool, other threads mark as well.
+    fn drain<const SHARED: bool>(&mut self, pool: Option<&Pool>) {
         const N: usize = 16;
+        /// Shorter stacks are not worth sharing.
+        const SPARE: usize = 512;
         let mut ring = [0u32; N];
         let (mut head, mut count) = (0, 0);
         loop {
             while count < N {
                 let Some(r) = self.stack.pop() else { break };
-                prefetch(r);
+                prefetch(r as usize);
                 ring[(head + count) % N] = r;
                 count += 1;
             }
@@ -365,27 +575,133 @@ impl Collector {
             head = (head + 1) % N;
             count -= 1;
             let h = Ref(a).header();
-            let hd = unsafe { *h };
+            let mut hd = unsafe { *h };
             if hd & MARK != 0 {
                 continue;
             }
-            unsafe { *h = hd | MARK };
-            self.set_live(a, size_of_object(a, hd));
+            if SHARED {
+                hd = unsafe { AtomicU32::from_ptr(h) }.fetch_or(MARK, Relaxed);
+                if hd & MARK != 0 {
+                    continue;
+                }
+                let p = pool.unwrap();
+                if self.stack.len() > SPARE && p.hungry.load(Relaxed) > 0 {
+                    // The oldest entries lead to the most.
+                    let newer = self.stack.split_off(self.stack.len() / 2);
+                    p.give(std::mem::replace(&mut self.stack, newer));
+                }
+            } else {
+                unsafe { *h = hd | MARK };
+            }
+            self.c.set_live::<SHARED>(a, size_of_object(a, hd));
             if hd & HASH_MASK == HASHED {
                 self.hashed.push(a);
             }
-            visit_refs(a, |s| self.mark(s));
+            visit_refs(a, self);
         }
     }
 
-    fn set_live(&mut self, from: u32, bytes: u32) {
+    /// Marks everything there is, on `threads` threads. Returns the hashed
+    /// objects.
+    fn finish(mut self, threads: usize) -> Vec<u32> {
+        if threads == 1 {
+            self.drain::<false>(None);
+            return self.hashed;
+        }
+        let stacks = self.stack.chunks(1024).map(|s| s.to_vec()).collect();
+        let pool = Pool { state: Mutex::new(Spare { stacks, idle: 0, threads }), wake: Condvar::new(), hungry: AtomicUsize::new(0) };
+        let hashed = Mutex::new(vec![]);
+        let work = || {
+            let mut m = Marker { c: self.c, stack: vec![], hashed: vec![] };
+            while let Some(stack) = pool.take() {
+                m.stack = stack;
+                m.drain::<true>(Some(&pool));
+            }
+            hashed.lock().unwrap().append(&mut m.hashed);
+        };
+        on_threads(threads, work, || {
+            pool.state.lock().unwrap().threads -= 1;
+        });
+        hashed.into_inner().unwrap()
+    }
+}
+
+impl Collector {
+    /// `table` must be all zero; a longer one is made if needed.
+    fn new(lo: u32, top: u32, mut table: Vec<Block>) -> Collector {
+        let n = ((top - lo) / BLOCK + 1) as usize;
+        if table.len() < n {
+            table = unsafe { Box::new_zeroed_slice(n).assume_init() }.into_vec();
+            let start = table.as_ptr() as usize;
+            arena::huge_pages(start, start + n * size_of::<Block>());
+        }
+        let shift = ((top - lo) / 64).next_power_of_two().clamp(BLOCK, 1 << 20).trailing_zeros();
+        let chunk = |_| Chunk { first: AtomicU32::new(NONE), end: AtomicU32::new(0), moved: AtomicBool::new(false) };
+        let chunks = (0..=(top - lo) >> shift).map(chunk).collect();
+        Collector { lo, top, blocks: table, chunks, chunk_shift: shift, grew: FxHashMap::default(), young_from: top, young: top }
+    }
+
+    #[inline(always)]
+    fn set_live<const SHARED: bool>(&self, from: u32, bytes: u32) {
+        let first = &self.chunks[((from - self.lo) >> self.chunk_shift) as usize].first;
+        if from < first.load(Relaxed) {
+            if SHARED {
+                first.fetch_min(from, Relaxed);
+            } else {
+                first.store(from, Relaxed);
+            }
+        }
         let mut w = (from - self.lo) / 4;
         let end = w + bytes / 4;
         while w < end {
-            let bit = w % 64;
-            let n = (end - w).min(64 - bit);
-            self.blocks[(w / 64) as usize].live |= (!0u64 >> (64 - n)) << bit;
+            let bit = w % 32;
+            let n = (end - w).min(32 - bit);
+            let bits = (!0u32 >> (32 - n)) << bit;
+            let live = &self.blocks[(w / 64) as usize].live[(w / 32 % 2) as usize];
+            if SHARED {
+                live.fetch_or(bits, Relaxed);
+            } else {
+                live.store(live.load(Relaxed) | bits, Relaxed);
+            }
             w += n;
+        }
+    }
+
+    /// Decides where live objects go: one after the other. Returns the end
+    /// of the last one.
+    fn place(&mut self, mut hashed: Vec<u32>) -> u32 {
+        hashed.sort_unstable();
+        let mut hashed = hashed.into_iter().peekable();
+        let mut to = self.lo;
+        let n = ((self.top - self.lo) / BLOCK + 1) as usize;
+        for (i, b) in self.blocks[..n].iter().enumerate() {
+            let live = b.live();
+            let start = self.lo + i as u32 * BLOCK;
+            let mut grew = 0u64;
+            while let Some(a) = hashed.next_if(|a| a - start < BLOCK) {
+                let bit = 1u64 << ((a - start) / 4);
+                let words = (live & (bit - 1)).count_ones() + (grew & (bit - 1)).count_ones();
+                if to + 4 * words < a {
+                    grew |= bit;
+                }
+            }
+            b.base.store(to | (grew != 0) as u32, Relaxed);
+            if grew != 0 {
+                self.grew.insert(i as u32, grew);
+            }
+            to += 4 * (live.count_ones() + grew.count_ones());
+        }
+        to
+    }
+
+    /// Lets objects allocated at `from` or later stay young, as they had
+    /// little time to die yet.
+    fn stay_young(&mut self, from: u32) {
+        let at = (from - self.lo).div_ceil(1 << self.chunk_shift).max(1) as usize;
+        let first = |c: &Chunk| c.first.load(Relaxed);
+        if let Some(a) = self.chunks.iter().skip(at).map(first).find(|&a| a != NONE) {
+            self.young_from = a;
+            self.young = self.forward(a);
         }
     }
 
@@ -397,15 +713,22 @@ impl Collector {
         let rel = old - self.lo;
         let b = &self.blocks[(rel / BLOCK) as usize];
         let below = (1u64 << (rel % BLOCK / 4)) - 1;
-        b.base + 4 * ((b.live & below).count_ones() + (b.grew & below).count_ones())
+        let base = b.base.load(Relaxed);
+        let mut words = (b.live() & below).count_ones();
+        if base & 1 != 0 {
+            words += (self.grew[&(rel / BLOCK)] & below).count_ones();
+        }
+        (base & !1) + 4 * words
     }
+    /// Points a reference at its object's new home. Null: there is none.
     #[inline(always)]
     fn update(&self, slot: *mut u32) {
-        unsafe {
-            if *slot >= self.lo {
-                *slot = self.forward(*slot);
-            }
+        if !slot.is_null() {
+            unsafe { *slot = self.forward(*slot) };
         }
+    }
+    fn updater(&self) -> Updater<'_> {
+        Updater { c: self, ring: [std::ptr::null_mut(); 16], n: 0, young: false }
     }
     pub fn is_live(&self, r: u32) -> bool {
         r < self.lo || unsafe { *Ref(r).header() & MARK != 0 }
@@ -416,25 +739,131 @@ impl Collector {
         let rel = from - self.lo;
         let mut bi = (rel / BLOCK) as usize;
         let Some(b) = self.blocks.get(bi) else { return self.top };
-        let mut bits = b.live & (!0u64 << (rel % BLOCK / 4));
+        let mut bits = b.live() & (!0u64 << (rel % BLOCK / 4));
         while bits == 0 {
             bi += 1;
             let Some(b) = self.blocks.get(bi) else { return self.top };
-            bits = b.live;
+            bits = b.live();
         }
         self.lo + bi as u32 * BLOCK + bits.trailing_zeros() * 4
     }
+
+    #[inline(always)]
+    fn objects(&self, i: usize) -> Objects<'_> {
+        let limit = self.lo as u64 + ((i as u64 + 1) << self.chunk_shift);
+        Objects { c: self, at: self.chunks[i].first.load(Relaxed), limit: limit.min(self.top as u64) as u32 }
+    }
+    #[inline(always)]
+    fn update_roots_(&self, slots: &[usize]) {
+        let mut u = self.updater();
+        for &s in slots {
+            u.slot(s as *mut u32);
+        }
+        u.finish();
+    }
+    /// Updates the references in remembered objects. Returns those that
+    /// still refer to young ones.
+    #[inline(always)]
+    fn update_old_(&self, list: &[Ref]) -> Vec<Ref> {
+        let mut still = vec![];
+        let mut u = self.updater();
+        for &r in list {
+            u.young = false;
+            visit_refs(r.0, &mut u);
+            if u.young {
+                still.push(r);
+            } else {
+                unsafe { *r.header() &= !MARK };
+            }
+        }
+        u.finish();
+        still
+    }
+    /// Updates the references in chunk `i`. Returns the objects that will
+    /// be old and refer to young ones, by their new addresses.
+    #[inline(always)]
+    fn update_chunk_(&self, i: usize) -> Vec<Ref> {
+        let mut remember = vec![];
+        let mut u = self.updater();
+        let mut end = 0;
+        for (a, _, size) in self.objects(i) {
+            u.young = false;
+            visit_refs(a, &mut u);
+            if u.young && a < self.young_from {
+                remember.push(Ref(self.forward(a)));
+            }
+            end = a + size;
+        }
+        u.finish();
+        self.chunks[i].end.store(end, Relaxed);
+        remember
+    }
+
+    /// For each chunk, where its objects and those before it end, and where
+    /// its first object goes; one more at the end.
+    fn moves(&self, new_top: u32) -> Vec<(u32, u32)> {
+        let mut end = self.lo;
+        let mut moves: Vec<_> = self.chunks.iter().map(|c| { end = c.end.load(Relaxed).max(end); (end, new_top) }).collect();
+        moves.push((end, new_top));
+        for (i, c) in self.chunks.iter().enumerate().rev() {
+            let first = c.first.load(Relaxed);
+            moves[i].1 = if first == NONE { moves[i + 1].1 } else { self.forward(first) };
+        }
+        moves
+    }
+    /// Moves the objects of chunk `i`, after those have moved that are where
+    /// they go.
+    #[inline(always)]
+    fn move_chunk_(&self, i: usize, moves: &[(u32, u32)]) {
+        let (from, to) = (moves[i].1, moves[i + 1].1);
+        if from < to {
+            let first = moves[..i].partition_point(|m| m.0 <= from);
+            let last = i.min(((to - 1 - self.lo) >> self.chunk_shift) as usize + 1);
+            for c in self.chunks.get(first..last).unwrap_or(&[]) {
+                while !c.moved.load(Acquire) {
+                    std::thread::yield_now();
+                }
+            }
+        }
+        for (a, hd, size) in self.objects(i) {
+            let dest = self.forward(a);
+            unsafe {
+                if dest != a {
+                    std::ptr::copy(a as usize as *const u32, dest as usize as *mut u32, size as usize / 4);
+                }
+                let nh = dest as usize as *mut u32;
+                *nh = hd & !MARK;
+                if hd & HASH_MASK == HASHED && dest < a {
+                    ((dest + size) as usize as *mut i32).write(address_hash(a));
+                    *nh = (hd & !MARK & !HASH_MASK) | HASH_MOVED;
+                }
+            }
+        }
+        self.chunks[i].moved.store(true, Release);
+    }
 }
 
+/// Checks that an old object which is not remembered has no young ones.
+struct Verifier {
+    of: u32,
+    young: u32,
+}
+impl Visitor for Verifier {
+    fn slot(&mut self, s: *mut u32) {
+        let (v, a) = (unsafe { *s }, self.of);
+        assert!(v < self.young, "GC verify: old {} at {a:#x} offset {} refers to young {v:#x} but is not remembered", Ref(a).klass().name.show(), s as usize as u32 - a);
+    }
+}
 fn verify_remembered(young: u32) {
+    for k in &vm().classes {
+        let listed = || vm().new_mirrors.contains(k);
+        assert!((k.mirror.0 < young && k.protection_domain.0 < young) || listed(), "GC verify: the mirror of {} is young", k.name.show());
+    }
     let mut a = arena::HEAP_START as u32;
     while a < young {
         let hd = unsafe { *Ref(a).header() };
         if hd & MARK == 0 {
-            visit_refs(a, |s| {
-                let v = unsafe { *s };
-                assert!(v < young, "GC verify: old {} at {a:#x} offset {} refers to young {v:#x} but is not remembered", Ref(a).klass().name.show(), s as usize as u32 - a);
-            });
+            visit_refs(a, &mut Verifier { of: a, young });
         }
         a += size_of_object(a, hd);
     }
@@ -473,76 +902,78 @@ fn collect_range(full: bool) {
     if full {
         forget(&mut h.remembered);
     }
-    let nblocks = ((top - lo) / BLOCK + 1) as usize;
-    let mut c = Collector { lo, top, blocks: vec![Block { base: 0, live: 0, grew: 0 }; nblocks], stack: vec![], hashed: vec![] };
+    // What survived last time is what to expect of a minor collection.
+    let much = if full { top - lo } else { 32 * h.survived.min((top - lo) / 32) };
+    let threads = if much > h.parallel { h.threads } else { 1 };
+    let mut phases = [0; 4];
+    let mut lap = |i: usize| phases[i] = started.elapsed().as_micros() as u64 - phases[..i].iter().sum::<u64>();
+    let mut c = Collector::new(lo, top, if full { vec![] } else { std::mem::take(&mut h.table) });
 
     // 1. Mark, recording each live object's extent in the block bitmaps:
-    // the later phases then visit live objects only.
-    crate::vm::visit_roots(&mut |s| c.mark(s));
-    for r in &h.remembered {
-        visit_refs(r.0, |s| c.mark(s));
-    }
-    c.drain();
-
-    // 2. New addresses. A hashed object that slides down needs one more
-    // word to keep its address-derived hash.
-    c.hashed.sort_unstable();
-    let mut new_top = lo;
-    let mut hi = 0;
-    for bi in 0..c.blocks.len() {
-        c.blocks[bi].base = new_top;
-        let block_end = lo as u64 + (bi as u64 + 1) * BLOCK as u64;
-        while hi < c.hashed.len() && (c.hashed[hi] as u64) < block_end {
-            let a = c.hashed[hi];
-            if c.forward(a) < a {
-                c.blocks[bi].grew |= 1 << ((a - lo) % BLOCK / 4);
-            }
-            hi += 1;
+    // the later phases then visit live objects only. Roots are remembered,
+    // because looking for them takes longer than going through them.
+    let mut roots: Vec<usize> = vec![];
+    let mut m = Marker { c: &c, stack: vec![], hashed: vec![] };
+    crate::vm::visit_roots(lo, full, |s| {
+        if unsafe { *s } >= lo {
+            roots.push(s as usize);
+            m.slot(s);
         }
-        new_top += 4 * (c.blocks[bi].live.count_ones() + c.blocks[bi].grew.count_ones());
-    }
-
-    crate::threads::update_monitors(&c);
-
-    // 3. Point every reference at its target's new home.
-    crate::vm::visit_roots(&mut |s| c.update(s));
+    });
     for r in &h.remembered {
-        visit_refs(r.0, |s| c.update(s));
+        visit_refs(r.0, &mut m);
     }
-    let mut a = c.next_live(lo);
-    while a < top {
-        let size = size_of_object(a, unsafe { *Ref(a).header() });
-        visit_refs(a, |s| c.update(s));
-        a = c.next_live(a + size);
+    let hashed = m.finish(threads);
+    lap(0);
+
+    // 2. New addresses.
+    let new_top = c.place(hashed);
+    if h.nursery != 0 {
+        c.stay_young(h.young_start.max(top.saturating_sub(h.nursery / 4)));
     }
+    c.young = c.young.min(new_top);
+    crate::threads::update_monitors(&c);
+    lap(1);
+
+    // 3. Point every reference at its target's new home, and see which old
+    // objects refer to young ones now.
+    const ROOTS: usize = 4096;
+    share_out(threads, roots.len().div_ceil(ROOTS), |i| c.update_roots(roots.chunks(ROOTS).nth(i).unwrap()));
+    vm().new_mirrors.retain(|k| k.mirror.0 >= c.young || k.protection_domain.0 >= c.young);
+    let old = std::mem::take(&mut h.remembered);
+    let still = Mutex::new(vec![]);
+    share_out(threads, old.len().div_ceil(ROOTS), |i| {
+        let mut list = c.update_old(old.chunks(ROOTS).nth(i).unwrap());
+        still.lock().unwrap().append(&mut list);
+    });
+    h.remembered = still.into_inner().unwrap();
+    let remember = Mutex::new(vec![]);
+    share_out(threads, c.chunks.len(), |i| {
+        let mut r = c.update_chunk(i);
+        if !r.is_empty() {
+            remember.lock().unwrap().append(&mut r);
+        }
+    });
+    lap(2);
 
     // 4. Slide objects down, in address order.
-    a = c.next_live(lo);
-    while a < top {
-        let hd = unsafe { *Ref(a).header() };
-        let size = size_of_object(a, hd);
-        let dest = c.forward(a);
-        unsafe {
-            if dest != a {
-                std::ptr::copy(a as usize as *const u32, dest as usize as *mut u32, size as usize / 4);
-            }
-            let nh = dest as usize as *mut u32;
-            *nh = hd & !MARK;
-            if hd & HASH_MASK == HASHED && dest < a {
-                ((dest + size) as usize as *mut i32).write(address_hash(a));
-                *nh = (hd & !MARK & !HASH_MASK) | HASH_MOVED;
-            }
-        }
-        a = c.next_live(a + size);
+    let moves = c.moves(new_top);
+    share_out(threads, c.chunks.len(), |i| c.move_chunk(i, &moves));
+    for r in remember.into_inner().unwrap() {
+        remember_old(&mut h.remembered, r);
     }
-    // Everything left is old now.
-    forget(&mut h.remembered);
+    let young = c.young;
+    if !full {
+        h.table = c.blocks;
+        h.table[..((top - lo) / BLOCK + 1) as usize].fill_with(Block::default);
+    }
+    lap(3);
     t.top = new_top;
     let dirty = t.limit;
     t.limit = new_top;
     if h.nursery != 0 {
-        h.young_start = new_top;
-        t.young_start = new_top;
+        h.young_start = young;
+        t.young_start = young;
         // Half the old generation, so small programs stay small and big
         // heaps collect rarely.
         h.nursery = ((new_top - start) / 2).clamp(h.nursery_max.min(NURSERY_MIN), h.nursery_max);
@@ -555,6 +986,7 @@ fn collect_range(full: bool) {
         h.full_count += 1;
     } else {
         h.minor_count += 1;
+        h.survived = new_top - lo;
     }
     // Return the unused tail to the OS, so that resident memory follows
     // the live set; the next young generation's pages stay.
@@ -566,7 +998,7 @@ fn collect_range(full: bool) {
     if full { h.full_ns += ns } else { h.minor_ns += ns }
     if h.verbose {
         eprintln!(
-            "[GC {} #{}: {}K -> {}K, limit {}K, {} us]",
+            "[GC {} #{}: {}K -> {}K, limit {}K, {} us, by phase {phases:?}]",
             if full { "full" } else { "minor" },
             if full { h.full_count } else { h.minor_count },
             (top - start) / 1024,

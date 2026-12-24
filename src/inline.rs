@@ -111,9 +111,46 @@ fn usual_receiver(site: *const u8, m: M) -> Option<K> {
     Some(r.klass)
 }
 
+/// Notes that compiled code looks at to see whether a method is still not
+/// overridden, a byte for each. They are next to each other because looking
+/// at the receiver's class instead means waiting for memory, again and again.
+#[derive(Default)]
+pub struct Notes {
+    by_method: FxHashMap<M, u32>,
+    free: std::ops::Range<u32>,
+}
+
+/// The address of the byte that tells, when it is not zero, that a class
+/// overrides `m`.
+fn note(m: M) -> u32 {
+    let n = &mut vm().notes;
+    *n.by_method.entry(m).or_insert_with(|| {
+        if n.free.is_empty() {
+            let a = crate::arena::alloc_bytes(NOTES, 64) as u32;
+            n.free = a..a + NOTES as u32;
+        }
+        n.free.next().unwrap()
+    })
+}
+const NOTES: usize = 1024;
+
+/// A class overrides `m`; it has no instances yet.
+pub fn set_overridden(mut m: M) {
+    m.overridden = true;
+    if let Some(&a) = vm().notes.by_method.get(&m) {
+        unsafe { *(a as usize as *mut u8) = 1 };
+    }
+}
+/// See `note`; None: a class does so already.
+pub fn unless_overridden(m: M) -> Option<u32> {
+    if m.overridden { None } else { Some(note(m)) }
+}
+
 /// What must hold for a call to run the expected method.
 pub enum Guard {
     Nothing,
+    /// The byte at this address is zero, see `note`.
+    Note(u32),
     /// The receiver's vtable has the method at this index.
     Vtable(u16),
     Class(K),
@@ -128,8 +165,10 @@ pub fn target(op: u8, m: M, k: K, site: *const u8) -> Option<(M, Guard)> {
         0xb6 if is_final(m) => Some((m, Guard::Nothing)),
         _ if m.vtable_index != NO_VTABLE => {
             let i = m.vtable_index;
-            let t = if m.overridden { usual_receiver(site, m)?.vtable()[i as usize] } else { m };
-            Some((t, Guard::Vtable(i)))
+            match unless_overridden(m) {
+                Some(a) => Some((m, Guard::Note(a))),
+                None => Some((usual_receiver(site, m)?.vtable()[i as usize], Guard::Vtable(i))),
+            }
         }
         _ => {
             let k = usual_receiver(site, m)?;

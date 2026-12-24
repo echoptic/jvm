@@ -15,14 +15,16 @@ use crate::arena;
 use crate::classfile::tag;
 use crate::heap::{DATA, LENGTH};
 use crate::inline::{self, Guard};
+use crate::interp::{DISPATCHES, Dispatch};
 use crate::jit::{MEM, Ty, arg_types, call_helper, finalize, java_sig, loc, zero_return};
+use crate::natives::STATIC_OFFSET;
 use crate::rt::{self, H, HEADER_KLASS, S, site};
 use crate::spill::Refs;
 use crate::stack::{PC_IN_THREAD, Scope, position};
 use crate::types::*;
 use crate::vm::*;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
-use cranelift_codegen::ir::{self, Block, BlockArg, InstBuilder, Value, types as ty};
+use cranelift_codegen::ir::{self, Block, BlockArg, InstBuilder, MemFlagsData, Value, types as ty};
 use cranelift_frontend::{FunctionBuilder, Switch, Variable};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeSet;
@@ -384,7 +386,7 @@ impl Tr<'_> {
     }
     fn helper(&mut self, h: H, args: &[Value]) -> Option<Value> {
         let c = call_helper(&mut self.b, self.t, h, args);
-        if matches!(h, H::Remember | H::InstanceOf | H::Fmod | H::Fmodf) {
+        if matches!(h, H::Remember | H::InstanceOf | H::Fmod | H::Fmodf | H::StringEquals | H::IdentityHash) {
             self.refs.leaves.push(c);
         }
         self.b.inst_results(c).first().copied()
@@ -395,6 +397,11 @@ impl Tr<'_> {
     fn iconst(&mut self, v: i64) -> Value {
         let x = self.b.ins().iconst(ty::I32, v);
         self.consts.insert(x, v as i32 as i64);
+        x
+    }
+    fn lconst(&mut self, v: i64) -> Value {
+        let x = self.b.ins().iconst(ty::I64, v);
+        self.consts.insert(x, v);
         x
     }
     fn addr(&mut self, r: Value) -> Value {
@@ -617,6 +624,19 @@ impl Tr<'_> {
         }
         b
     }
+    /// Throws `kind` at `pc` if `c` is zero. What that takes is out of the
+    /// usual path's way.
+    fn require(&mut self, c: Value, kind: Trap, pc: usize, index: Option<Value>) {
+        let out = self.trap(kind, pc);
+        let (ok, fail) = (self.b.create_block(), self.cold_block());
+        self.b.ins().brif(c, ok, &NO_ARGS, fail, &NO_ARGS);
+        self.enter(fail);
+        let p = self.position(pc);
+        let p = self.b.ins().iconst(ty::I32, p as i64);
+        let args: Vec<_> = std::iter::once(p).chain(index).map(BlockArg::Value).collect();
+        self.b.ins().jump(out, &args);
+        self.enter(ok);
+    }
     fn trap_body(&mut self, kind: Trap, out: Block, b: Block) {
         self.enter(b);
         self.b.set_srcloc(loc(PC_IN_THREAD));
@@ -635,12 +655,7 @@ impl Tr<'_> {
         if Some(r) == self.body.this || !self.nonnull.insert(r) {
             return;
         }
-        let out = self.trap(Trap::Npe, pc);
-        let ok = self.b.create_block();
-        let p = self.position(pc);
-        let p = self.b.ins().iconst(ty::I32, p as i64);
-        self.b.ins().brif(r, ok, &NO_ARGS, out, &[BlockArg::Value(p)]);
-        self.enter(ok);
+        self.require(r, Trap::Npe, pc, None);
     }
 
     // --------------------------------------------------------- heap access
@@ -687,12 +702,7 @@ impl Tr<'_> {
         let a = self.addr(arr);
         let len = self.b.ins().load(ty::I32, MEM, a, LENGTH as i32);
         let c = self.b.ins().icmp(IntCC::UnsignedLessThan, i, len);
-        let out = self.trap(Trap::Index, pc);
-        let ok = self.b.create_block();
-        let p = self.position(pc);
-        let p = self.b.ins().iconst(ty::I32, p as i64);
-        self.b.ins().brif(c, ok, &NO_ARGS, out, &[BlockArg::Value(p), BlockArg::Value(i)]);
-        self.enter(ok);
+        self.require(c, Trap::Index, pc, Some(i));
         let i = self.b.ins().uextend(ty::I64, i);
         let i = if size > 1 { self.b.ins().ishl_imm_u(i, size.trailing_zeros() as i64) } else { i };
         self.b.ins().iadd(a, i)
@@ -765,6 +775,18 @@ impl Tr<'_> {
             Some(f) => f.kind,
             None => Kind::from_desc(member_info(k, cp).2.get()[0]),
         };
+        if let Some(f) = f.filter(|f| is_get && is_static && f.flags.is_final() && kind != Kind::Ref && f.klass.state == State::Initialized) {
+            // It has its value by now, for good.
+            let v = f.value();
+            let v = match kind {
+                Kind::Long => self.lconst(v as i64),
+                Kind::Float => self.b.ins().f32const(ir::immediates::Ieee32::with_bits(v as u32)),
+                Kind::Double => self.b.ins().f64const(ir::immediates::Ieee64::with_bits(v)),
+                _ => self.iconst(v as i32 as i64),
+            };
+            self.push(Ty::of(kind), v);
+            return;
+        }
         let val = if is_get { None } else { Some(self.pop()) };
         let (obj, base, off);
         if is_static {
@@ -971,11 +993,8 @@ impl Tr<'_> {
         let args: Vec<Value> = self.body.stack.drain(at..).map(|s| s.0).collect();
         let ret = ret_kind(desc);
         let m = peek_method(k, cp).filter(|m| m.is_static() == (op == 0xb8));
-        if op == 0xb8 {
-            if let Some(v) = m.and_then(|m| self.intrinsic(m, &args)) {
-                self.push(Ty::of(ret), v);
-                return;
-            }
+        if m.is_some_and(|m| self.intrinsic(m, &args, pc)) {
+            return;
         }
         if m.is_some_and(|m| self.try_inline(op, cp, m, &args, pc)) {
             return;
@@ -1002,8 +1021,21 @@ impl Tr<'_> {
             }
             (0xb6, Some(m)) if m.vtable_index != NO_VTABLE => {
                 self.null_check(args[0], pc);
-                let rk = self.klass_of(args[0]);
-                let v = self.field32(rk, VTABLE + 4 * m.vtable_index as usize);
+                let v = match inline::unless_overridden(m) {
+                    None => self.vtable_entry(args[0], m.vtable_index),
+                    Some(note) => {
+                        let bad = self.note(note);
+                        let (other, done) = (self.cold_block(), self.b.create_block());
+                        let r = self.b.append_block_param(done, ty::I32);
+                        let mv = self.b.ins().iconst(ty::I32, m.0 as i64);
+                        self.b.ins().brif(bad, other, &NO_ARGS, done, &[BlockArg::Value(mv)]);
+                        self.enter(other);
+                        let v = self.vtable_entry(args[0], m.vtable_index);
+                        self.b.ins().jump(done, &[BlockArg::Value(v)]);
+                        self.enter(done);
+                        r
+                    }
+                };
                 self.addr(v)
             }
             _ => {
@@ -1013,8 +1045,17 @@ impl Tr<'_> {
         };
         self.call(target, &types, ret, &args, pc);
     }
+    fn vtable_entry(&mut self, recv: Value, i: u16) -> Value {
+        let rk = self.klass_of(recv);
+        self.field32(rk, VTABLE + 4 * i as usize)
+    }
+    /// See `inline::Notes`.
+    fn note(&mut self, a: u32) -> Value {
+        let a = self.b.ins().iconst(ty::I64, a as i64);
+        self.b.ins().uload8(ty::I32, MEM, a, 0)
+    }
     /// The method that a call of `cp` runs on `recv`, by the call's inline
-    /// cache.
+    /// cache, or by the VM's for calls with many kinds of receivers.
     fn dispatch(&mut self, cp: u16, recv: Value, pc: usize) -> Value {
         let s = site(self.body.k, cp, 0);
         let rk = self.klass_of(recv);
@@ -1023,7 +1064,31 @@ impl Tr<'_> {
         let hit = self.b.ins().icmp(IntCC::Equal, cached, rk);
         let (fast, slow, ok) = (self.b.create_block(), self.cold_block(), self.b.create_block());
         let r = self.b.append_block_param(ok, ty::I32);
-        self.b.ins().brif(hit, fast, &NO_ARGS, slow, &NO_ARGS);
+        let miss = self.b.create_block();
+        self.b.ins().brif(hit, fast, &NO_ARGS, miss, &NO_ARGS);
+        self.enter(miss);
+        match peek_method(self.body.k, cp) {
+            None => {
+                self.b.ins().jump(slow, &NO_ARGS);
+            }
+            Some(m) => {
+                // As in `interp::dispatch`.
+                let i = self.b.ins().bxor_imm_u(rk, m.0 as i64);
+                let i = self.b.ins().ushr_imm_u(i, 3);
+                let i = self.b.ins().band_imm_u(i, DISPATCHES as i64 - 1);
+                let i = self.addr(i);
+                let i = self.b.ins().imul_imm_s(i, size_of::<Dispatch>() as i64);
+                let d = self.b.ins().iconst(ty::I64, vm().dispatches.as_ptr() as i64);
+                let d = self.b.ins().iadd(d, i);
+                let dk = self.b.ins().load(ty::I32, MEM, d, offset_of!(Dispatch, k) as i32);
+                let dm = self.b.ins().load(ty::I32, MEM, d, offset_of!(Dispatch, m) as i32);
+                let x = self.b.ins().load(ty::I32, MEM, d, offset_of!(Dispatch, target) as i32);
+                let dk = self.b.ins().bxor(dk, rk);
+                let dm = self.b.ins().bxor_imm_u(dm, m.0 as i64);
+                let differs = self.b.ins().bor(dk, dm);
+                self.b.ins().brif(differs, slow, &NO_ARGS, ok, &[BlockArg::Value(x)]);
+            }
+        }
         self.enter(slow);
         let sv = self.b.ins().iconst(ty::I32, s.0 as i64);
         let x = self.helper(H::InvokeVirtual, &[sv, recv]).unwrap();
@@ -1072,10 +1137,8 @@ impl Tr<'_> {
                 }
                 return true;
             }
-            Guard::Vtable(i) => {
-                let rk = self.klass_of(args[0]);
-                (self.field32(rk, VTABLE + 4 * i as usize), m.0)
-            }
+            Guard::Note(a) => (self.note(a), 0),
+            Guard::Vtable(i) => (self.vtable_entry(args[0], i), m.0),
             Guard::Class(k) => (self.klass_of(args[0]), k.0),
         };
         vm().jit.stats.guarded += 1;
@@ -1086,7 +1149,14 @@ impl Tr<'_> {
         self.b.ins().brif(same, fast, &NO_ARGS, slow, &NO_ARGS);
 
         self.enter(slow);
-        let target = if matches!(guard, Guard::Class(_)) { self.dispatch(cp, args[0], pc) } else { self.addr(got) };
+        let target = match guard {
+            Guard::Class(_) => self.dispatch(cp, args[0], pc),
+            Guard::Note(_) => {
+                let v = self.vtable_entry(args[0], m.vtable_index);
+                self.addr(v)
+            }
+            _ => self.addr(got),
+        };
         self.call(target, &arg_types(m), m.ret, args, pc);
         let v = r.map(|_| BlockArg::Value(self.pop()));
         self.b.ins().jump(done, v.as_slice());
@@ -1162,18 +1232,145 @@ impl Tr<'_> {
         r
     }
 
-    /// Static methods that are a machine instruction or two.
-    fn intrinsic(&mut self, m: M, args: &[Value]) -> Option<Value> {
-        if m.klass.loader != 0 || !matches!(m.klass.name.get(), b"java/lang/Math" | b"java/lang/StrictMath") {
-            return None;
+    /// Methods of the class library that are a few instructions. Returns
+    /// false if `m` is none.
+    fn intrinsic(&mut self, m: M, args: &[Value], pc: usize) -> bool {
+        if m.klass.loader != 0 {
+            return false;
         }
-        Some(match (m.name.get(), m.desc.get()) {
-            (b"sqrt", _) => self.b.ins().sqrt(args[0]),
-            (b"abs", b"(D)D" | b"(F)F") => self.b.ins().fabs(args[0]),
-            (b"max", b"(II)I") => self.b.ins().smax(args[0], args[1]),
-            (b"min", b"(II)I") => self.b.ins().smin(args[0], args[1]),
-            _ => return None,
-        })
+        let (name, desc) = (m.name.get(), m.desc.get());
+        let i = self.b.ins();
+        let v = match (m.klass.name.get(), name, desc) {
+            (b"java/lang/Math" | b"java/lang/StrictMath", ..) => match (name, desc) {
+                (b"sqrt", _) => i.sqrt(args[0]),
+                (b"abs", b"(D)D" | b"(F)F") => i.fabs(args[0]),
+                (b"abs", _) => i.iabs(args[0]),
+                (b"max", b"(II)I" | b"(JJ)J") => i.smax(args[0], args[1]),
+                (b"min", b"(II)I" | b"(JJ)J") => i.smin(args[0], args[1]),
+                (b"floor", _) if vm().jit.rounds => i.floor(args[0]),
+                (b"ceil", _) if vm().jit.rounds => i.ceil(args[0]),
+                (b"rint", _) if vm().jit.rounds => i.nearest(args[0]),
+                _ => return false,
+            },
+            (b"java/lang/Double", b"doubleToRawLongBits", _) => i.bitcast(ty::I64, MemFlagsData::new(), args[0]),
+            (b"java/lang/Double", b"longBitsToDouble", _) => i.bitcast(ty::F64, MemFlagsData::new(), args[0]),
+            (b"java/lang/Float", b"floatToRawIntBits", _) => i.bitcast(ty::I32, MemFlagsData::new(), args[0]),
+            (b"java/lang/Float", b"intBitsToFloat", _) => i.bitcast(ty::F32, MemFlagsData::new(), args[0]),
+            (b"java/lang/Integer" | b"java/lang/Long", ..) => {
+                let v = match name {
+                    b"bitCount" => i.popcnt(args[0]),
+                    b"numberOfLeadingZeros" => i.clz(args[0]),
+                    b"numberOfTrailingZeros" => i.ctz(args[0]),
+                    b"reverseBytes" => i.bswap(args[0]),
+                    _ => return false,
+                };
+                // The counts are ints.
+                if desc == b"(J)I" { self.b.ins().ireduce(ty::I32, v) } else { v }
+            }
+            (b"java/lang/Thread", b"currentThread", _) => {
+                let v = self.thread_load(ty::I32, offset_of!(Thread, java_thread));
+                self.nonnull.insert(v);
+                v
+            }
+            (b"java/lang/Object", b"getClass", _) => {
+                self.null_check(args[0], pc);
+                let k = self.klass_of(args[0]);
+                let v = self.field32(k, offset_of!(Klass, mirror));
+                self.or_call(v, m, args, pc)
+            }
+            (b"java/lang/String", b"hashCode", _) => {
+                self.null_check(args[0], pc);
+                let v = self.field32(args[0], vm().wk.string_hash as usize);
+                self.or_call(v, m, args, pc)
+            }
+            (b"java/lang/String", b"equals", _) => {
+                self.null_check(args[0], pc);
+                self.helper(H::StringEquals, args).unwrap()
+            }
+            (b"java/lang/System", b"identityHashCode", _) => self.helper(H::IdentityHash, args).unwrap(),
+            (b"sun/misc/Unsafe", ..) => return self.unsafe_access(name, desc, args, pc),
+            _ => return false,
+        };
+        if m.ret == Kind::Ref { self.push_ref(v) } else { self.push(Ty::of(m.ret), v) }
+        true
+    }
+    /// `v`, or what the call of `m` returns if `v` is zero.
+    fn or_call(&mut self, v: Value, m: M, args: &[Value], pc: usize) -> Value {
+        let (slow, done) = (self.cold_block(), self.b.create_block());
+        let r = self.b.append_block_param(done, ty::I32);
+        self.b.ins().brif(v, done, &[BlockArg::Value(v)], slow, &NO_ARGS);
+        self.enter(slow);
+        if m.ret == Kind::Ref {
+            self.refs.values.push(v);
+        }
+        let target = self.b.ins().iconst(ty::I64, m.0 as i64);
+        self.call(target, &arg_types(m), m.ret, args, pc);
+        let x = self.pop();
+        self.b.ins().jump(done, &[BlockArg::Value(x)]);
+        self.enter(done);
+        r
+    }
+    /// `Unsafe`'s loads, stores and compare-and-swaps of fields and elements.
+    /// The VM lock makes them all atomic and ordered.
+    fn unsafe_access(&mut self, name: &[u8], desc: &[u8], args: &[Value], pc: usize) -> bool {
+        let part = |s: &'static [u8]| name.strip_prefix(s).filter(|_| desc.starts_with(b"(Ljava/lang/Object;J"));
+        let (op, kind) = if let Some(k) = part(b"get") {
+            (b'g', k)
+        } else if let Some(k) = part(b"put") {
+            (b'p', k.strip_prefix(b"Ordered").unwrap_or(k))
+        } else if let Some(k) = part(b"compareAndSwap") {
+            (b'c', k)
+        } else {
+            return false;
+        };
+        let kind = match kind.strip_suffix(b"Volatile").unwrap_or(kind) {
+            b"Int" => Kind::Int,
+            b"Long" => Kind::Long,
+            b"Object" => Kind::Ref,
+            _ => return false,
+        };
+        self.null_check(args[0], pc);
+        // As in `natives::unsafe_addr`.
+        let (obj, off) = (args[1], args[2]);
+        let base = self.addr(obj);
+        let addr = if self.consts.get(&off).is_some_and(|&o| o as u64 & STATIC_OFFSET == 0) {
+            self.b.ins().iadd(base, off)
+        } else {
+            let is_static = self.b.ins().band_imm_u(off, STATIC_OFFSET as i64);
+            let field = self.b.ins().iadd(base, off);
+            let place = self.b.ins().bxor(off, is_static);
+            let place = self.b.ins().select(obj, place, off);
+            self.b.ins().select(is_static, place, field)
+        };
+        match op {
+            b'g' => {
+                let v = self.load_field(kind, addr, 0);
+                if kind == Kind::Ref { self.push_ref(v) } else { self.push(Ty::of(kind), v) }
+            }
+            b'p' => {
+                self.store_field(kind, args[3], addr, 0);
+                if kind == Kind::Ref {
+                    self.barrier(obj, args[3]);
+                }
+            }
+            _ => {
+                let old = self.load_field(kind, addr, 0);
+                let same = self.b.ins().icmp(IntCC::Equal, old, args[3]);
+                let (swap, done) = (self.b.create_block(), self.b.create_block());
+                let r = self.b.append_block_param(done, ty::I32);
+                let result = self.b.ins().uextend(ty::I32, same);
+                self.b.ins().brif(same, swap, &NO_ARGS, done, &[BlockArg::Value(result)]);
+                self.enter(swap);
+                self.store_field(kind, args[4], addr, 0);
+                if kind == Kind::Ref {
+                    self.barrier(obj, args[4]);
+                }
+                self.b.ins().jump(done, &[BlockArg::Value(result)]);
+                self.enter(done);
+                self.push(Ty::I, r);
+            }
+        }
+        true
     }
 
     /// The function object's class implements the interface; its fields are
@@ -1259,12 +1456,7 @@ impl Tr<'_> {
         let x = self.pop();
         let known = self.consts.get(&y).copied();
         if !known.is_some_and(|c| c != 0) {
-            let out = self.trap(Trap::Arith, pc);
-            let ok = self.b.create_block();
-            let p = self.position(pc);
-        let p = self.b.ins().iconst(ty::I32, p as i64);
-            self.b.ins().brif(y, ok, &NO_ARGS, out, &[BlockArg::Value(p)]);
-            self.enter(ok);
+            self.require(y, Trap::Arith, pc, None);
         }
         let v = if known.is_some_and(|c| c != 0 && c != -1) {
             if rem { self.b.ins().srem(x, y) } else { self.b.ins().sdiv(x, y) }
@@ -1357,8 +1549,7 @@ impl Tr<'_> {
                 self.push(Ty::F, v);
             }
             tag::LONG => {
-                let v = self.b.ins().iconst(ty::I64, k.cp.long(cp) as i64);
-                self.consts.insert(v, k.cp.long(cp) as i64);
+                let v = self.lconst(k.cp.long(cp) as i64);
                 self.push(Ty::J, v);
             }
             tag::DOUBLE => {
@@ -1401,8 +1592,7 @@ impl Tr<'_> {
                 self.push(I, v);
             }
             0x09 | 0x0a => {
-                let v = self.b.ins().iconst(ty::I64, op as i64 - 9);
-                self.consts.insert(v, op as i64 - 9);
+                let v = self.lconst(op as i64 - 9);
                 self.push(J, v);
             }
             0x0b..=0x0d => {
@@ -1513,6 +1703,10 @@ impl Tr<'_> {
                     0xc7 => IntCC::NotEqual,
                     _ => int_cc(op - 0x99),
                 };
+                if let Some(&x) = self.consts.get(&x) {
+                    self.goto(if holds(cc, x, 0) { to } else { next });
+                    return true;
+                }
                 self.flush();
                 let (a, b) = (self.target(to as u32), self.target(next as u32));
                 match cc {
@@ -1531,6 +1725,10 @@ impl Tr<'_> {
                 let x = self.pop();
                 self.poll(pc, to);
                 let cc = int_cc((op - 0x9f) % 6);
+                if let (Some(&x), Some(&y)) = (self.consts.get(&x), self.consts.get(&y)) {
+                    self.goto(if holds(cc, x, y) { to } else { next });
+                    return true;
+                }
                 let c = self.b.ins().icmp(cc, x, y);
                 self.branch(c, to, next);
                 return true;
@@ -1763,6 +1961,17 @@ impl Tr<'_> {
 const LOCAL_TYPES: [Ty; 5] = [Ty::I, Ty::J, Ty::F, Ty::D, Ty::L];
 
 /// Conditions in the order of if<cond> opcodes.
+fn holds(cc: IntCC, x: i64, y: i64) -> bool {
+    match cc {
+        IntCC::Equal => x == y,
+        IntCC::NotEqual => x != y,
+        IntCC::SignedLessThan => x < y,
+        IntCC::SignedGreaterThanOrEqual => x >= y,
+        IntCC::SignedGreaterThan => x > y,
+        IntCC::SignedLessThanOrEqual => x <= y,
+        _ => unreachable!("not a comparison of ints"),
+    }
+}
 fn int_cc(i: u8) -> IntCC {
     [
         IntCC::Equal,

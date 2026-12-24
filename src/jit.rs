@@ -59,6 +59,8 @@ pub struct Jit {
     pub verbose: bool,
     /// See inline.rs.
     pub inlining: bool,
+    /// The processor rounds floating point numbers itself.
+    pub rounds: bool,
 }
 
 #[derive(Default)]
@@ -102,8 +104,11 @@ impl Jit {
         c.extend_from_slice(&[0x41, 0xff, 0xe3]);
         unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), common as *mut u8, c.len()) };
         let env = |k: &str, d: &str| std::env::var(k).unwrap_or(d.into());
+        let isa = make_isa(&env("JVM_OPT", "none"), &env("JVM_RA", "backtracking"));
+        let rounds = !cfg!(target_arch = "x86_64") || isa.isa_flags().iter().any(|f| f.name == "has_sse41" && f.as_bool() == Some(true));
         Jit {
-            isa: make_isa(&env("JVM_OPT", "none"), &env("JVM_RA", "backtracking")),
+            isa,
+            rounds,
             builder: Some(Box::default()),
             spare: vec![],
             compiler: None,

@@ -43,11 +43,26 @@ pub fn init() {
         let c = map(0, CODE_SIZE, rw | libc::PROT_EXEC, 0);
         CODE = Bump { top: c, end: c + CODE_SIZE };
         CODE_BASE = c;
+        huge_pages(META_START + SMALL, META_END);
+        huge_pages(c + SMALL / 8, c + CODE_SIZE);
     }
 }
 
 pub fn map_heap(bytes: usize) -> usize {
-    map(HEAP_START, bytes, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_FIXED_NOREPLACE)
+    let p = map(HEAP_START, bytes, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_FIXED_NOREPLACE);
+    huge_pages(p + SMALL, p + bytes);
+    p
+}
+/// What a region holds in small pages before large ones begin: they would
+/// only cost small programs memory.
+const SMALL: usize = 32 << 20;
+/// Big programs jump around so much that looking up addresses takes a good
+/// part of their time, which large pages save.
+pub fn huge_pages(from: usize, to: usize) {
+    let from = from.next_multiple_of(2 << 20);
+    if from < to {
+        unsafe { libc::madvise(from as *mut _, to - from, libc::MADV_HUGEPAGE) };
+    }
 }
 
 /// Zeroed, permanent metadata memory.

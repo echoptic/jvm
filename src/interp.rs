@@ -115,10 +115,11 @@ impl Frame {
 
 /// A remembered result of `select`.
 #[derive(Clone, Copy)]
+#[repr(C)]
 pub struct Dispatch {
-    k: K,
-    m: M,
-    target: M,
+    pub k: K,
+    pub m: M,
+    pub target: M,
 }
 pub const NO_DISPATCH: Dispatch = Dispatch { k: P::NULL, m: P::NULL, target: P::NULL };
 pub const DISPATCHES: usize = 1024;
@@ -442,7 +443,7 @@ unsafe fn replace(t: T, m: M, fr: *mut Frame, code: usize) -> u64 {
 // ------------------------------------------------------------- memory
 
 #[inline(always)]
-unsafe fn load(kind: Kind, p: *const u8) -> u64 {
+pub unsafe fn load(kind: Kind, p: *const u8) -> u64 {
     unsafe {
         match kind {
             Kind::Boolean => *p as u64,
@@ -455,7 +456,7 @@ unsafe fn load(kind: Kind, p: *const u8) -> u64 {
     }
 }
 #[inline(always)]
-unsafe fn store(kind: Kind, p: *mut u8, v: u64) {
+pub unsafe fn store(kind: Kind, p: *mut u8, v: u64) {
     unsafe {
         match kind {
             Kind::Boolean => *p = v as u8 & 1,
@@ -788,11 +789,11 @@ unsafe fn run(mut t: T, mut m: M, base: *mut u64) -> u64 {
                             }
                             let wide = f.kind.bytes() == 8;
                             if op == 0xb2 {
-                                *sp = load(f.kind, f.slot() as *const u8);
+                                *sp = f.value();
                                 sp = sp.add(1 + wide as usize);
                             } else {
                                 sp = sp.sub(1 + wide as usize);
-                                store(f.kind, f.slot() as *mut u8, *sp);
+                                f.set_value(*sp);
                             }
                             next!(3)
                         }
