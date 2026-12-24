@@ -380,7 +380,7 @@ impl Pass<'_> {
         let load = |f: &mut Function, before: Inst| {
             let mut c = FuncCursor::new(f).at_inst(before);
             let a = c.ins().stack_addr(ty::I64, slot, offset as i32);
-            Place::Value(c.ins().load(ty::I32, MEM, a, 0))
+            Place::Value(c.ins().uload32(MEM, a, 0))
         };
         let mut changes: Vec<(Inst, Place)> = vec![];
         for i in 0..self.live.len() {
@@ -436,7 +436,7 @@ impl Pass<'_> {
         let params: Vec<Option<Value>> = self
             .joins
             .iter()
-            .map(|j| j.same.is_none().then(|| self.f.dfg.append_block_param(self.g.nodes[j.node as usize].block, ty::I32)))
+            .map(|j| j.same.is_none().then(|| self.f.dfg.append_block_param(self.g.nodes[j.node as usize].block, ty::I64)))
             .collect();
         let read = |p: &Self, c: Place| match p.original(c) {
             Place::Value(v) => v,
@@ -467,7 +467,7 @@ impl Pass<'_> {
             }
         };
         let a = c.ins().stack_addr(ty::I64, slot, offset as i32);
-        c.ins().store(MEM, value, a, 0);
+        c.ins().istore32(MEM, value, a, 0);
     }
 
     /// The copy of the reference that is in a register at the start of `n`.

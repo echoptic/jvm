@@ -4,8 +4,8 @@
 //! still show it: see `stack::Scope`.
 use crate::interp::Tier;
 use crate::rt::special_target;
-use crate::translate::Outline;
-use crate::types::P;
+use crate::outline::Outline;
+use crate::types::{Kind, P};
 use crate::vm::*;
 use rustc_hash::FxHashMap;
 
@@ -146,13 +146,98 @@ pub fn unless_overridden(m: M) -> Option<u32> {
     if m.overridden { None } else { Some(note(m)) }
 }
 
+/// Methods of the class library that are a few instructions or a call that
+/// needs no frame.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Builtin {
+    Sqrt,
+    FAbs,
+    Abs,
+    Max,
+    Min,
+    Floor,
+    Ceil,
+    Rint,
+    /// The same bits as another type.
+    Bits,
+    BitCount,
+    LeadingZeros,
+    TrailingZeros,
+    ReverseBytes,
+    CurrentThread,
+    GetClass,
+    StringHash,
+    StringEquals,
+    IdentityHash,
+    UnsafeGet(Kind),
+    UnsafePut(Kind),
+    UnsafeSwap(Kind),
+}
+pub fn builtin(m: M) -> Option<Builtin> {
+    use Builtin::*;
+    if m.klass.loader != 0 {
+        return None;
+    }
+    let (name, desc) = (m.name.get(), m.desc.get());
+    let rounds = vm().jit.rounds;
+    Some(match m.klass.name.get() {
+        b"java/lang/Math" | b"java/lang/StrictMath" => match (name, desc) {
+            (b"sqrt", _) => Sqrt,
+            (b"abs", b"(D)D" | b"(F)F") => FAbs,
+            (b"abs", _) => Abs,
+            (b"max", b"(II)I" | b"(JJ)J") => Max,
+            (b"min", b"(II)I" | b"(JJ)J") => Min,
+            (b"floor", _) if rounds => Floor,
+            (b"ceil", _) if rounds => Ceil,
+            (b"rint", _) if rounds => Rint,
+            _ => return None,
+        },
+        b"java/lang/Double" | b"java/lang/Float" => match name {
+            b"doubleToRawLongBits" | b"longBitsToDouble" | b"floatToRawIntBits" | b"intBitsToFloat" => Bits,
+            _ => return None,
+        },
+        b"java/lang/Integer" | b"java/lang/Long" => match name {
+            b"bitCount" => BitCount,
+            b"numberOfLeadingZeros" => LeadingZeros,
+            b"numberOfTrailingZeros" => TrailingZeros,
+            b"reverseBytes" => ReverseBytes,
+            _ => return None,
+        },
+        b"java/lang/Thread" if name == b"currentThread" => CurrentThread,
+        b"java/lang/Object" if name == b"getClass" => GetClass,
+        b"java/lang/String" => match (name, desc) {
+            (b"hashCode", _) => StringHash,
+            (b"equals", _) => StringEquals,
+            _ => return None,
+        },
+        b"java/lang/System" if name == b"identityHashCode" => IdentityHash,
+        b"sun/misc/Unsafe" if desc.starts_with(b"(Ljava/lang/Object;J") => {
+            let (make, kind): (fn(Kind) -> Builtin, _) = if let Some(k) = name.strip_prefix(b"get") {
+                (UnsafeGet, k)
+            } else if let Some(k) = name.strip_prefix(b"put") {
+                (UnsafePut, k.strip_prefix(b"Ordered").unwrap_or(k))
+            } else {
+                (UnsafeSwap, name.strip_prefix(b"compareAndSwap")?)
+            };
+            make(match kind.strip_suffix(b"Volatile").unwrap_or(kind) {
+                b"Int" => Kind::Int,
+                b"Long" => Kind::Long,
+                b"Object" => Kind::Ref,
+                _ => return None,
+            })
+        }
+        _ => return None,
+    })
+}
+
 /// What must hold for a call to run the expected method.
 pub enum Guard {
     Nothing,
     /// The byte at this address is zero, see `note`.
     Note(u32),
-    /// The receiver's vtable has the method at this index.
-    Vtable(u16),
+    /// The receiver's vtable has the method at this index. That of this
+    /// class does, which most receivers have.
+    Vtable(K, u16),
     Class(K),
 }
 
@@ -167,7 +252,10 @@ pub fn target(op: u8, m: M, k: K, site: *const u8) -> Option<(M, Guard)> {
             let i = m.vtable_index;
             match unless_overridden(m) {
                 Some(a) => Some((m, Guard::Note(a))),
-                None => Some((usual_receiver(site, m)?.vtable()[i as usize], Guard::Vtable(i))),
+                None => {
+                    let k = usual_receiver(site, m)?;
+                    Some((k.vtable()[i as usize], Guard::Vtable(k, i)))
+                }
             }
         }
         _ => {

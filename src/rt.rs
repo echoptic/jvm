@@ -12,11 +12,13 @@ use crate::vm::*;
 use cranelift_codegen::ir::types::{F32, F64, I32, I64};
 
 /// What an instruction needs that was not resolved when it was compiled.
-/// `a` and `b` are zero until the slow path has run.
+/// `a` is zero until the slow path has run.
 #[repr(C)]
 pub struct Site {
+    /// For a call by the receiver's class: that class, and the code that the
+    /// call runs then.
     pub a: u32,
-    pub b: u32,
+    pub code: usize,
     pub klass: K,
     pub cp: u16,
     pub flags: u16,
@@ -30,7 +32,7 @@ pub const STATIC: u16 = 2;
 pub const ARRAY_OF: u16 = 4;
 
 pub fn site(klass: K, cp: u16, flags: u16) -> S {
-    arena::alloc(Site { a: 0, b: 0, klass, cp, flags })
+    arena::alloc(Site { a: 0, code: 0, klass, cp, flags })
 }
 
 macro_rules! helpers {
@@ -47,54 +49,56 @@ macro_rules! helpers {
         pub fn table() -> [usize; H_COUNT] { [$($f as *const () as usize),*] }
     };
 }
+/// The address of an object or of metadata, in 64 bits.
+const A: cranelift_codegen::ir::Type = I64;
 helpers! {
-    New new_(I32) I32;
-    NewArray new_array_(I32, I32) I32;
-    MultiNewArray multi_new_array(I32, I32, I64) I32;
-    NewSite new_site(I32) I32;
-    ClassOf class_site(I32) I32;
-    StaticAddr static_addr(I32) I32;
-    FieldOffset field_offset_(I32) I32;
-    Ldc ldc(I32) I32;
-    InvokeStatic invoke_static(I32) I32;
-    InvokeVirtual invoke_virtual(I32, I32) I32;
-    Indy indy(I32) I32;
-    CheckCast check_cast(I32, I32);
-    InstanceOf instance_of(I32, I32) I32;
-    StoreCheck store_check(I32, I32);
-    Remember remember_(I32);
+    New new_(A) A;
+    NewArray new_array_(A, I32) A;
+    MultiNewArray multi_new_array(A, I32, I64) A;
+    NewSite new_site(A) A;
+    ClassOf class_site(A) A;
+    StaticAddr static_addr(A) A;
+    FieldOffset field_offset_(A) A;
+    Ldc ldc(A) A;
+    InvokeStatic invoke_static(A) A;
+    InvokeVirtual invoke_virtual(A, A) A;
+    Indy indy(A) A;
+    CheckCast check_cast(A, A);
+    InstanceOf instance_of(A, A) I32;
+    StoreCheck store_check(A, A);
+    Remember remember_(A);
     ThrowNpe throw_npe(I32);
     ThrowIndex throw_index(I32, I32);
     ThrowArith throw_arith(I32);
-    Throw throw_(I32);
+    Throw throw_(A);
     FindHandler find_handler(I32, I32, I32) I32;
-    MonitorEnter monitor_enter(I32);
-    MonitorExit monitor_exit(I32);
-    Unlock unlock(I32);
+    MonitorEnter monitor_enter(A);
+    MonitorExit monitor_exit(A);
+    Unlock unlock(A);
     Safepoint safepoint_();
     StackOverflow stack_overflow_();
     Native native(I32, I64) I64;
     Abstract abstract_(I32);
-    LinkTo link_to(I32, I32, I32) I32;
+    LinkTo link_to(I32, A, A) A;
     VerifyError verify_error(I32);
     Fmod fmod_(F64, F64) F64;
     Fmodf fmodf_(F32, F32) F32;
-    StringEquals string_equals(I32, I32) I32;
-    IdentityHash identity_hash(I32) I32;
+    StringEquals string_equals(A, A) I32;
+    IdentityHash identity_hash(A) I32;
 }
 
 /// The value, or 0 with the exception pending.
 trait OrZero {
-    fn z(self) -> u32;
+    fn z(self) -> u64;
 }
 impl OrZero for R<Ref> {
-    fn z(self) -> u32 {
-        self.map_or(0, |r| r.0)
+    fn z(self) -> u64 {
+        self.map_or(0, |r| r.0 as u64)
     }
 }
 impl<T> OrZero for R<P<T>> {
-    fn z(self) -> u32 {
-        self.map_or(0, |r| r.0)
+    fn z(self) -> u64 {
+        self.map_or(0, |r| r.0 as u64)
     }
 }
 
@@ -115,11 +119,11 @@ fn make_room(bytes: u64) {
     }
 }
 
-pub extern "C" fn new_(k: K) -> u32 {
+pub extern "C" fn new_(k: K) -> u64 {
     make_room(k.object_bytes as u64);
     new_object(k).z()
 }
-pub extern "C" fn new_array_(k: K, len: i32) -> u32 {
+pub extern "C" fn new_array_(k: K, len: i32) -> u64 {
     if len >= 0 {
         make_room(array_bytes(k, len));
     }
@@ -139,7 +143,7 @@ pub fn new_instance(k: K, cp: u16) -> R<Ref> {
     make_room(k.object_bytes as u64);
     new_object(k)
 }
-extern "C" fn new_site(mut s: S) -> u32 {
+extern "C" fn new_site(mut s: S) -> u64 {
     if s.a == 0 {
         let Ok(k) = instantiable(s.klass, s.cp) else { return 0 };
         if k.state != State::Initialized {
@@ -149,7 +153,7 @@ extern "C" fn new_site(mut s: S) -> u32 {
     }
     new_(P::from_raw(s.a))
 }
-pub extern "C" fn multi_new_array(k: K, n: u32, counts: *const i32) -> u32 {
+pub extern "C" fn multi_new_array(k: K, n: u32, counts: *const i32) -> u64 {
     let counts = unsafe { std::slice::from_raw_parts(counts, n as usize) };
     if let Some(c) = counts.iter().find(|&&c| c < 0) {
         throw("java/lang/NegativeArraySizeException", &c.to_string());
@@ -174,15 +178,15 @@ pub fn multi_array(k: K, counts: &[i32]) -> R<Ref> {
 
 // ------------------------------------------------------------- resolution
 
-extern "C" fn class_site(mut s: S) -> u32 {
+extern "C" fn class_site(mut s: S) -> u64 {
     if s.a == 0 {
         let r = resolve_class(s.klass, s.cp);
-        s.a = if s.flags & ARRAY_OF != 0 { r.map(array_class_of) } else { r }.z();
+        s.a = if s.flags & ARRAY_OF != 0 { r.map(array_class_of) } else { r }.z() as u32;
     }
-    s.a
+    s.a as u64
 }
 /// Address of a static field; its class is initialized.
-extern "C" fn static_addr(mut s: S) -> u32 {
+extern "C" fn static_addr(mut s: S) -> u64 {
     let Ok(f) = resolve_field(s.klass, s.cp) else { return 0 };
     if !f.is_static() {
         throw("java/lang/IncompatibleClassChangeError", &format!("Expected static field {}.{}", dotted(f.klass), f.name.show()));
@@ -194,29 +198,29 @@ extern "C" fn static_addr(mut s: S) -> u32 {
     if f.klass.state == State::Initialized {
         s.a = f.offset;
     }
-    f.offset
+    f.offset as u64
 }
-extern "C" fn field_offset_(mut s: S) -> u32 {
+extern "C" fn field_offset_(mut s: S) -> u64 {
     let Ok(f) = resolve_field(s.klass, s.cp) else { return 0 };
     if f.is_static() {
         throw("java/lang/IncompatibleClassChangeError", &format!("Expected non-static field {}.{}", dotted(f.klass), f.name.show()));
         return 0;
     }
     s.a = f.offset;
-    f.offset
+    f.offset as u64
 }
 /// The root cell of an object constant.
-extern "C" fn ldc(mut s: S) -> u32 {
+extern "C" fn ldc(mut s: S) -> u64 {
     let k = s.klass;
     s.a = match k.cp.tag(s.cp) {
-        tag::STRING | tag::OBJECT_R => resolve_string(k, s.cp).z(),
+        tag::STRING | tag::OBJECT_R => resolve_string(k, s.cp).z() as u32,
         tag::CLASS | tag::CLASS_R => match resolve_class(k, s.cp).and_then(mirror_cell) {
             Ok(c) => c,
             Err(_) => 0,
         },
-        _ => crate::invoke::resolve_constant(k, s.cp).z(),
+        _ => crate::invoke::resolve_constant(k, s.cp).z() as u32,
     };
-    s.a
+    s.a as u64
 }
 /// The address of the (created) mirror reference of `k`, itself a root.
 pub fn mirror_cell(k: K) -> R<u32> {
@@ -234,7 +238,7 @@ pub fn special_target(k: K, m: M) -> M {
 }
 
 /// The target of an invokestatic or invokespecial.
-extern "C" fn invoke_static(mut s: S) -> u32 {
+extern "C" fn invoke_static(mut s: S) -> u64 {
     let Ok(m) = resolve_method(s.klass, s.cp) else { return 0 };
     if s.flags & SPECIAL != 0 {
         if m.is_static() {
@@ -242,7 +246,7 @@ extern "C" fn invoke_static(mut s: S) -> u32 {
             return 0;
         }
         s.a = special_target(s.klass, m).0;
-        return s.a;
+        return s.a as u64;
     }
     if !m.is_static() {
         throw("java/lang/IncompatibleClassChangeError", &format!("Expected static method {}", *m));
@@ -254,12 +258,12 @@ extern "C" fn invoke_static(mut s: S) -> u32 {
     if m.klass.state == State::Initialized {
         s.a = m.0;
     }
-    m.0
+    m.0 as u64
 }
 
 /// An inline cache miss: finds the target for `recv`, which becomes the
 /// site's cached class.
-extern "C" fn invoke_virtual(mut s: S, recv: Ref) -> u32 {
+extern "C" fn invoke_virtual(mut s: S, recv: Ref) -> u64 {
     let resolved = matches!(s.klass.cp.tag(s.cp), tag::METHOD_R | tag::IMETHOD_R);
     let (m, recv) = if resolved {
         (M::from_raw(s.klass.cp.data(s.cp)), recv)
@@ -274,17 +278,17 @@ extern "C" fn invoke_virtual(mut s: S, recv: Ref) -> u32 {
     }
     let Some(target) = crate::interp::dispatch(recv, m) else { return 0 };
     s.a = recv.klass().0;
-    s.b = target.0;
-    target.0
+    s.code = target.entry;
+    target.0 as u64
 }
 
 /// Links an invokedynamic: the class of the function object it makes.
-extern "C" fn indy(mut s: S) -> u32 {
-    s.a = crate::indy::link(s.klass, s.cp).z();
-    s.a
+extern "C" fn indy(mut s: S) -> u64 {
+    s.a = crate::indy::link(s.klass, s.cp).z() as u32;
+    s.a as u64
 }
 
-pub extern "C" fn link_to(kind: u32, recv: Ref, mn: Ref) -> u32 {
+pub extern "C" fn link_to(kind: u32, recv: Ref, mn: Ref) -> u64 {
     if mn.is_null() || (kind != Poly::LinkStatic as u32 && recv.is_null()) {
         npe();
         return 0;
@@ -298,9 +302,9 @@ pub extern "C" fn link_to(kind: u32, recv: Ref, mn: Ref) -> u32 {
         if init_class(m.klass).is_err() {
             return 0;
         }
-        return m.0;
+        return m.0 as u64;
     }
-    if kind == Poly::LinkSpecial as u32 { m.0 } else { select(recv.klass(), m).0 }
+    if kind == Poly::LinkSpecial as u32 { m.0 as u64 } else { select(recv.klass(), m).0 as u64 }
 }
 
 

@@ -15,7 +15,9 @@
 //! bits": everything allocated since the last collection, [young_start,
 //! top), is the young generation. A minor collection marks only young
 //! objects (from the roots plus the remembered old objects) and slides the
-//! survivors down onto the old generation's end, which promotes them all.
+//! survivors down onto the old generation's end. That makes them old, except
+//! for those from the last quarter: they were just made, and most of them
+//! are about to die, so they stay young until the next collection.
 //! The write barrier remembers an old object the first time a reference to
 //! a young one is stored in it; outside a collection an old object's mark
 //! bit means "remembered". A full collection is the same code over the
@@ -23,7 +25,12 @@
 //!
 //! Forwarding addresses are computed from a side table built during the
 //! collection: per 64-word block, the new address of the block's start and
-//! a bitmap of live words. It costs 24 bytes per 256 bytes of collected heap.
+//! a bitmap of live words. It costs 12 bytes per 256 bytes of collected heap.
+//!
+//! A collection with much to do shares each phase among threads: marking
+//! takes work from a common pool, the table and the references are updated
+//! in chunks of the heap, and a chunk slides once the ones that its objects
+//! move over have moved.
 //!
 //! Allocation bumps `Thread::top` up to `Thread::limit`; the memory between
 //! them is already zero. Compiled code does this inline. The window moves on

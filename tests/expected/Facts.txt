@@ -1,0 +1,20 @@
+walk 1368427776 820
+walkOut 193672576 java.lang.NullPointerException
+branches 1313961192 2
+swapped 701984088 10
+casts 1735348896 nullnullnull
+nested -1597952977 25838362
+condAtEnd 1604489448 704
+labels 825944084 33
+switches 51824562 12
+inHandler -1452131136 4
+calls 1893825792 435
+calls of others 1355279616 11215
+calls of a new class 2147352256 432
+areas -1204385408 14.0
+areas, mixed 1018616192 -71.0null;r -1.0;shape
+hashes 960650792 431048149
+recursion -696064936 377
+overflow 297152402 java.lang.StackOverflowError
+constants -1862948772 3763
+null receiver -654189476 1.0

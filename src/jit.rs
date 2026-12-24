@@ -15,6 +15,7 @@
 //! own. Meanwhile the method stays interpreted; its next call after that
 //! installs the code.
 use crate::arena;
+use crate::inline::{self, Builtin};
 use crate::interp::Tier;
 use crate::rt;
 use crate::spill::{self, Refs};
@@ -22,9 +23,10 @@ use crate::stack::{Blob, Scope, Site};
 use crate::types::*;
 use crate::vm::*;
 use cranelift_codegen::Context;
+use cranelift_codegen::{MachReloc, RelocTarget};
 use cranelift_codegen::binemit::Reloc;
 use cranelift_codegen::control::ControlPlane;
-use cranelift_codegen::ir::{self, AbiParam, InstBuilder, MemFlagsData, SourceLoc, UserFuncName, types as ty};
+use cranelift_codegen::ir::{self, AbiParam, ExternalName, InstBuilder, MemFlagsData, SourceLoc, UserFuncName, types as ty};
 use cranelift_codegen::isa::{CallConv, OwnedTargetIsa};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
@@ -77,7 +79,28 @@ pub struct Stats {
     pub compile_ns: u64,
 }
 
+/// Memory that no other kind of access below is about: frames.
 pub const MEM: MemFlagsData = MemFlagsData::new().with_notrap();
+/// Compiled code uses memory for things that cannot be in the same place. A
+/// store of one kind does not change what is known about the others.
+const REGIONS: [&str; 4] = ["VM data", "fields", "elements", "fixed"];
+fn region(i: u32) -> MemFlagsData {
+    MEM.with_alias_region(Some(ir::AliasRegion::from_u32(i)))
+}
+pub fn vm_data() -> MemFlagsData {
+    region(0)
+}
+pub fn java() -> MemFlagsData {
+    region(1)
+}
+pub fn elements() -> MemFlagsData {
+    region(2)
+}
+/// What never changes: an object's class and length, and most of a class.
+/// The address must be good, so this does not go before a test for null.
+pub fn fixed() -> MemFlagsData {
+    region(3).with_readonly(true)
+}
 
 fn make_isa(opt: &str, regalloc: &str) -> OwnedTargetIsa {
     let mut b = settings::builder();
@@ -237,6 +260,26 @@ pub fn make_stubs(ms: &mut [Method]) {
     }
 }
 
+/// Makes the stub of `m` go to its `code`, for calls that go to the stub.
+fn redirect(stub: usize, m: M, code: usize) {
+    if !DIRECT {
+        return;
+    }
+    let p = stub as *mut u8;
+    unsafe {
+        if *p == 0xb8 && (p.add(1) as *const u32).read_unaligned() == m.0 {
+            // jmp code
+            *p = 0xe9;
+            (p.add(1) as *mut i32).write_unaligned((code as i64 - (stub + 5) as i64) as i32);
+        }
+    }
+}
+/// Do calls of a known method go there directly? Elsewhere, code can be too
+/// far away for that.
+pub const DIRECT: bool = cfg!(target_arch = "x86_64");
+/// The target of a direct call from a function to its own start.
+pub const ITSELF: u32 = u32::MAX;
+
 // ------------------------------------------------------------- types
 
 /// A value's type in compiled code.
@@ -263,7 +306,8 @@ impl Ty {
     }
     pub fn ir(self) -> ir::Type {
         match self {
-            Ty::J => ty::I64,
+            // An address of 32 bits, extended with zeros.
+            Ty::J | Ty::L => ty::I64,
             Ty::F => ty::F32,
             Ty::D => ty::F64,
             _ => ty::I32,
@@ -304,6 +348,9 @@ struct Job {
     log: bool,
     sites: Vec<Site>,
     slots: Vec<u32>,
+    /// Direct calls: where the distance goes, and the target's place in the
+    /// code region.
+    calls: Vec<(u32, u32)>,
     /// `Blob::frame`.
     frame: u32,
     compile_ns: u64,
@@ -351,10 +398,13 @@ fn prepare(sig: ir::Signature, method: M, at_loop: Option<usize>, build: impl fo
     let t0 = Instant::now();
     let j = &mut vm().jit;
     let mut builder = j.builder.take().expect("compilation is not reentrant");
-    let mut job = j.spare.pop().unwrap_or_else(|| Box::new(Job { ctx: Context::new(), refs: Refs::default(), log: false, sites: vec![], slots: vec![], frame: 0, compile_ns: 0 }));
+    let mut job = j.spare.pop().unwrap_or_else(|| Box::new(Job { ctx: Context::new(), refs: Refs::default(), log: false, sites: vec![], slots: vec![], calls: vec![], frame: 0, compile_ns: 0 }));
     job.ctx.clear();
     job.ctx.func.name = UserFuncName::testcase(method.to_string());
     job.ctx.func.signature = sig;
+    for (i, name) in REGIONS.into_iter().enumerate() {
+        job.ctx.func.dfg.alias_regions.insert(ir::AliasRegionData { user_id: i as u32, description: name.into() });
+    }
     job.refs.values.clear();
     job.refs.leaves.clear();
     let scopes = build(FunctionBuilder::new(&mut job.ctx.func, &mut builder), &mut job.refs);
@@ -389,9 +439,12 @@ impl Job {
             eprintln!("{d}");
         }
         let buf = &cc.buffer;
-        for r in buf.relocs() {
-            panic!("unexpected relocation {:?} in compiled code", r.kind as Reloc);
-        }
+        let names = ctx.func.params.user_named_funcs();
+        let call = |r: &MachReloc| match (r.kind, r.target.clone()) {
+            (Reloc::X86CallPCRel4, RelocTarget::ExternalName(ExternalName::User(n))) => (r.offset, names[n].index),
+            _ => panic!("unexpected relocation {:?} in compiled code", r.kind),
+        };
+        self.calls = buf.relocs().iter().map(call).collect();
         // One record per call instruction.
         let locs = buf.get_srclocs_sorted();
         let mut maps = buf.user_stack_maps().iter().peekable();
@@ -428,6 +481,11 @@ fn install(mut job: Box<Job>, of: Purpose) -> usize {
     let len = code.len() as u32;
     let start = arena::alloc_code(code.len());
     unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), start as *mut u8, code.len()) };
+    for (at, to) in job.calls.drain(..) {
+        let next = start + at as usize + 4;
+        let to = if to == ITSELF { start } else { arena::code_at(to) };
+        unsafe { ((next - 4) as *mut i32).write_unaligned((to as i64 - next as i64) as i32) };
+    }
     let mut m = of.method;
     let (sites, slots) = (take(&mut job.sites).into(), take(&mut job.slots).into());
     j.blobs.push(Blob { start, len, frame: job.frame, method: m, scopes: of.scopes.into(), sites, slots });
@@ -445,6 +503,7 @@ fn install(mut job: Box<Job>, of: Purpose) -> usize {
     if let Some(pc) = of.at_loop {
         j.loops.insert((m, pc), Some(start));
     } else {
+        redirect(m.entry, m, start);
         m.entry = start;
         if matches!(m.tier, Tier::New | Tier::Interpreted | Tier::Queued) {
             m.tier = Tier::Compiled;
@@ -527,14 +586,14 @@ fn prepare_method(m: M) -> (Box<Job>, Purpose) {
         if m.poly != Poly::None {
             poly_body(b, refs, m, &args);
         } else if m.flags.is_abstract() {
-            let (t, _) = start(&mut b);
+            start(&mut b);
             let mv = b.ins().iconst(ty::I32, m.0 as i64);
-            call_helper(&mut b, t, rt::H::Abstract, &[mv]);
+            call_helper(&mut b, rt::H::Abstract, &[mv]);
             zero_return(&mut b, m.ret);
             b.seal_all_blocks();
             finalize(b);
         } else if m.native.is_some() || m.flags.is_native() {
-            native_body(b, m, &args);
+            native_body(b, refs, m, &args);
         } else {
             return crate::translate::translate(b, refs, m, &args, None);
         }
@@ -573,29 +632,52 @@ pub fn loop_code(mut m: M, pc: usize) -> Option<usize> {
 }
 
 /// Calls runtime helper `h` through the thread's helper table.
-pub fn call_helper(b: &mut FunctionBuilder, t: ir::Value, h: rt::H, args: &[ir::Value]) -> ir::Inst {
+pub fn call_helper(b: &mut FunctionBuilder, h: rt::H, args: &[ir::Value]) -> ir::Inst {
+    let t = b.ins().get_pinned_reg(ty::I64);
     let (params, ret) = h.sig();
     let mut s = ir::Signature::new(CallConv::SystemV);
     s.params.extend(params.iter().map(|&p| AbiParam::new(p)));
     s.returns.extend(ret.iter().map(|&p| AbiParam::new(p)));
     let sig = b.import_signature(s);
-    let f = b.ins().load(ty::I64, MEM.with_can_move(true), t, (std::mem::offset_of!(Thread, helpers) + 8 * h as usize) as i32);
+    let f = b.ins().load(ty::I64, fixed().with_can_move(true), t, (std::mem::offset_of!(Thread, helpers) + 8 * h as usize) as i32);
     b.ins().call_indirect(sig, f, args)
 }
 
-fn start(b: &mut FunctionBuilder) -> (ir::Value, Vec<ir::Value>) {
+fn start(b: &mut FunctionBuilder) -> Vec<ir::Value> {
     let e = b.create_block();
     b.append_block_params_for_function_params(e);
     b.switch_to_block(e);
     b.set_srcloc(loc(0));
-    let t = b.ins().get_pinned_reg(ty::I64);
-    (t, b.block_params(e).to_vec())
+    b.block_params(e).to_vec()
 }
 
 /// A native method: its arguments go to an array on the stack, where they
 /// are GC roots.
-fn native_body(mut b: FunctionBuilder, m: M, args: &[Ty]) {
-    let (t, vals) = start(&mut b);
+fn native_body(mut b: FunctionBuilder, refs: &mut Refs, m: M, args: &[Ty]) {
+    let vals = start(&mut b);
+    // Maps call these for keys of any kind, where the compiler cannot put
+    // something better in place of the call.
+    match inline::builtin(m) {
+        Some(Builtin::StringHash) => {
+            let hash = b.ins().load(ty::I32, java(), vals[0], vm().wk.string_hash as i32);
+            let (known, unknown) = (b.create_block(), b.create_block());
+            b.set_cold_block(unknown);
+            b.ins().brif(hash, known, &[], unknown, &[]);
+            b.switch_to_block(known);
+            b.ins().return_(&[hash]);
+            b.switch_to_block(unknown);
+        }
+        Some(Builtin::StringEquals) => {
+            let call = call_helper(&mut b, rt::H::StringEquals, &vals);
+            refs.leaves.push(call);
+            let same = b.inst_results(call)[0];
+            b.ins().return_(&[same]);
+            b.seal_all_blocks();
+            finalize(b);
+            return;
+        }
+        _ => {}
+    }
     let slot = b.create_sized_stack_slot(ir::StackSlotData::new(ir::StackSlotKind::ExplicitSlot, 8 * args.len().max(1) as u32, 3));
     for (i, (&v, a)) in vals.iter().zip(args).enumerate() {
         let v = if a.ir() == ty::I32 { b.ins().uextend(ty::I64, v) } else { v };
@@ -603,7 +685,7 @@ fn native_body(mut b: FunctionBuilder, m: M, args: &[Ty]) {
     }
     let mv = b.ins().iconst(ty::I32, m.0 as i64);
     let p = b.ins().stack_addr(ty::I64, slot, 0);
-    let call = call_helper(&mut b, t, rt::H::Native, &[mv, p]);
+    let call = call_helper(&mut b, rt::H::Native, &[mv, p]);
     for (i, a) in args.iter().enumerate() {
         if *a == Ty::L {
             b.func.dfg.append_user_stack_map_entry(call, ir::UserStackMapEntry { ty: ty::I32, slot, offset: 8 * i as u32 });
@@ -622,7 +704,7 @@ fn ret_raw(b: &mut FunctionBuilder, r: ir::Value, ret: Kind) {
             b.ins().return_(&[]);
             return;
         }
-        Kind::Long => r,
+        Kind::Long | Kind::Ref => r,
         Kind::Double => b.ins().bitcast(ty::F64, MemFlagsData::new(), r),
         Kind::Float => {
             let x = b.ins().ireduce(ty::I32, r);
@@ -636,17 +718,14 @@ fn ret_raw(b: &mut FunctionBuilder, r: ir::Value, ret: Kind) {
 /// The signature-polymorphic methods: find the real target, then pass the
 /// arguments on (see invoke.rs).
 fn poly_body(mut b: FunctionBuilder, refs: &mut Refs, m: M, args: &[Ty]) {
-    let (t, mut vals) = start(&mut b);
+    let mut vals = start(&mut b);
     for (&v, a) in vals.iter().zip(args) {
         if *a == Ty::L {
             refs.values.push(v);
         }
     }
     let mut args = args.to_vec();
-    let field = |b: &mut FunctionBuilder, r: ir::Value, off: u32| {
-        let a = b.ins().uextend(ty::I64, r);
-        b.ins().load(ty::I32, MEM, a, off as i32)
-    };
+    let field = |b: &mut FunctionBuilder, r: ir::Value, off: u32| b.ins().uload32(MEM, r, off as i32);
     let o = &vm().jli;
     let target = match m.poly {
         Poly::Linked => {
@@ -654,10 +733,10 @@ fn poly_body(mut b: FunctionBuilder, refs: &mut Refs, m: M, args: &[Ty]) {
             let link = crate::invoke::poly_link(m);
             if let Some(cell) = link.appendix {
                 let a = b.ins().iconst(ty::I64, cell.0 as i64);
-                vals.push(b.ins().load(ty::I32, MEM, a, 0));
+                vals.push(b.ins().uload32(MEM, a, 0));
                 args.push(Ty::L);
             }
-            b.ins().iconst(ty::I32, link.target.0 as i64)
+            b.ins().iconst(ty::I64, link.target.0 as i64)
         }
         Poly::InvokeBasic => {
             let null = b.create_block();
@@ -665,7 +744,7 @@ fn poly_body(mut b: FunctionBuilder, refs: &mut Refs, m: M, args: &[Ty]) {
             b.ins().brif(vals[0], ok, &[], null, &[]);
             b.switch_to_block(null);
             let pc = b.ins().iconst(ty::I32, 0);
-            call_helper(&mut b, t, rt::H::ThrowNpe, &[pc]);
+            call_helper(&mut b, rt::H::ThrowNpe, &[pc]);
             zero_return(&mut b, m.ret);
             b.switch_to_block(ok);
             let form = field(&mut b, vals[0], o.mh_form);
@@ -676,9 +755,9 @@ fn poly_body(mut b: FunctionBuilder, refs: &mut Refs, m: M, args: &[Ty]) {
             // linkTo*: the MemberName is the last argument.
             let mn = vals.pop().unwrap();
             args.pop();
-            let recv = if m.poly == Poly::LinkStatic { b.ins().iconst(ty::I32, 0) } else { vals[0] };
+            let recv = if m.poly == Poly::LinkStatic { b.ins().iconst(ty::I64, 0) } else { vals[0] };
             let kind = b.ins().iconst(ty::I32, m.poly as i64);
-            let c = call_helper(&mut b, t, rt::H::LinkTo, &[kind, recv, mn]);
+            let c = call_helper(&mut b, rt::H::LinkTo, &[kind, recv, mn]);
             let target = b.inst_results(c)[0];
             let fail = b.create_block();
             let ok = b.create_block();
@@ -690,8 +769,7 @@ fn poly_body(mut b: FunctionBuilder, refs: &mut Refs, m: M, args: &[Ty]) {
         }
     };
     let sig = b.import_signature(java_sig(&args, m.ret));
-    let a = b.ins().uextend(ty::I64, target);
-    let entry = b.ins().load(ty::I64, MEM, a, 0);
+    let entry = b.ins().load(ty::I64, MEM, target, 0);
     let c = b.ins().call_indirect(sig, entry, &vals);
     let r = b.inst_results(c).to_vec();
     b.ins().return_(&r);

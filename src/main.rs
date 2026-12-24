@@ -18,6 +18,7 @@ mod natives_net;
 mod natives_nio;
 mod natives_process;
 mod natives_zip;
+mod outline;
 mod rt;
 mod spill;
 mod stack;

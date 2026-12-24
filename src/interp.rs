@@ -294,7 +294,7 @@ unsafe fn poly_target(t: T, m: M, args: *mut u64) -> Option<M> {
                 let mn = Ref(*args.add(n - 1) as u32);
                 let recv = if m.poly == Poly::LinkStatic { Ref::NULL } else { Ref(*args as u32) };
                 let target = with_args(t, m, args, Holds::Args, || rt::link_to(m.poly as u32, recv, mn));
-                M::from_raw(target).opt()
+                M::from_raw(target as u32).opt()
             }
         }
     }
@@ -409,7 +409,7 @@ fn constant(k: K, i: u16) -> R<Ref> {
 #[inline(never)]
 unsafe fn function_object(k: K, i: u16, sp: *mut u64) -> R<(Ref, usize)> {
     let l: K = if k.cp.tag(i) == tag::INDY_R { P::from_raw(k.cp.data(i)) } else { crate::indy::link(k, i)? };
-    let r = Ref(rt::new_(l));
+    let r = Ref(rt::new_(l) as u32);
     if r.is_null() {
         return Err(Throw);
     }
@@ -896,7 +896,7 @@ unsafe fn run(mut t: T, mut m: M, base: *mut u64) -> u64 {
                             if r == 0 {
                                 break 'throw;
                             }
-                            put!(1, Ref(r), if op == 0xbc { 2 } else { 3 })
+                            put!(1, Ref(r as u32), if op == 0xbc { 2 } else { 3 })
                         }
                         0xbe => {
                             let r = reference!(1);
@@ -966,7 +966,7 @@ unsafe fn run(mut t: T, mut m: M, base: *mut u64) -> u64 {
                             if r == 0 {
                                 break 'throw;
                             }
-                            put!(n, Ref(r), 4)
+                            put!(n, Ref(r as u32), 4)
                         }
                         _ => {
                             (*fr).ip = ip;

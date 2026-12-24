@@ -145,6 +145,14 @@ pub fn alloc_code(n: usize) -> usize {
 pub fn is_code(a: usize) -> bool {
     unsafe { a.wrapping_sub(CODE_BASE) < CODE_SIZE }
 }
+/// A place in the code region as a distance from its start.
+pub fn code_offset(a: usize) -> u32 {
+    debug_assert!(is_code(a));
+    unsafe { (a - CODE_BASE) as u32 }
+}
+pub fn code_at(offset: u32) -> usize {
+    unsafe { CODE_BASE + offset as usize }
+}
 pub fn code_used() -> usize {
     unsafe { (*(&raw const CODE)).top - CODE_BASE }
 }
