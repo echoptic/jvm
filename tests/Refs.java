@@ -67,5 +67,11 @@ public class Refs {
         ThreadLocal<String> t = ThreadLocal.withInitial(() -> "local"); t.get(); t = null; System.gc();
         ThreadLocal<String> u = ThreadLocal.withInitial(() -> "local"); System.out.println(u.get());
     }
-    public static void main(String[] args) throws Exception { queues(); maps(); phantom(); old(); cleared(); queues(); soft(); maps(); }
+    /** Far more than may exist at a time: their memory is freed by a phantom reference. */
+    static void direct() {
+        long sum = 0;
+        for (int i = 0; i < 100; i++) { java.nio.ByteBuffer b = java.nio.ByteBuffer.allocateDirect(4 << 20); b.putInt(i * 4, i); sum += b.getInt(i * 4) + b.get((4 << 20) - 1); }
+        System.out.println("direct " + sum);
+    }
+    public static void main(String[] args) throws Exception { queues(); maps(); phantom(); old(); cleared(); direct(); queues(); soft(); maps(); }
 }

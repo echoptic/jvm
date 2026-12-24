@@ -54,9 +54,16 @@ guesses where it relies on them, so nothing ever has to be deoptimized.
 - **Values** are 64-bit slots in the interpreter and machine registers in
   compiled code. References are 32-bit addresses in both.
 - **Calls** go through `Method::entry`, which is compiled code or a stub that
-  enters the interpreter; compiled callers do not have to know. Interface
-  calls have an inline cache. A callee's first interpreter slots are the
-  caller's operands, so arguments are not copied.
+  enters the interpreter; compiled callers do not have to know. When the
+  callee is known, compiled code calls it directly, and the call is patched
+  once the callee is compiled. Virtual calls that nearly always meet the same
+  class compare the receiver's class and call that method directly; other
+  interface calls have an inline cache. A callee's first interpreter slots
+  are the caller's operands, so arguments are not copied.
+- **Checks** happen once: that a value is not null, that an index is within
+  an array, or that an object is of a class is remembered in the code that
+  follows, and in loops that do not change the value (`src/outline.rs`,
+  `src/translate.rs`).
 - **Exceptions** are a pending exception in the thread, checked after calls.
 - **Precise stacks**: Cranelift records where references are in the frame at
   each call. A collection moves objects, so compiled code loads a reference
@@ -73,7 +80,9 @@ guesses where it relies on them, so nothing ever has to be deoptimized.
   compiled code compares the receiver with that; if it differs, it makes the
   call. One machine frame then stands for several Java methods, and a table
   per compiled method lets stack traces show them all.
-- `Math.sqrt`, `abs`, `min` and `max` compile to instructions.
+- Many small methods of the class library compile to a few instructions:
+  much of `Math`, bit operations, `Unsafe` accesses, `Object.getClass`,
+  `Thread.currentThread`. `String.equals` and `hashCode` are native.
 
 ## Memory
 
@@ -95,12 +104,20 @@ The **garbage collector** (`src/heap.rs`) is a generational, sliding
 mark-compact collector. Allocation bumps a pointer. A minor collection marks
 young objects reachable from the roots and from remembered old objects, then
 slides the survivors down onto the old generation; nothing is copied twice,
-and forwarding addresses live in a side table that exists only during the
-collection. Full collections run when the old generation has doubled. Unused
-memory goes back to the OS after each collection. `-Xmn` sets the young
-generation (default: half of the old one, from 2 MB to 32 MB),
-`-XX:-UseGenerationalGC` turns generations off, and `-XX:+VerifyBeforeGC`
-checks the write barriers.
+and forwarding addresses live in a side table of 12 bytes for each 256 bytes
+collected. Objects allocated just before a minor collection stay young until
+the next one, because most of them are about to die. Full collections run
+when the old generation has doubled. Larger collections share their work
+between up to 4 threads (`-XX:ParallelGCThreads=<n>`); the program is stopped
+meanwhile. Unused memory goes back to the OS after each collection.
+
+Weak and phantom references are cleared and enqueued as soon as a collection
+finds their objects dead. Soft references also need to have been unused for a
+second per free megabyte, and are all cleared before an `OutOfMemoryError`.
+
+`-Xmn` sets the young generation (default: half of the old one, from 2 MB to
+32 MB), `-XX:-UseGenerationalGC` turns generations off, and
+`-XX:+VerifyBeforeGC` checks the write barriers.
 
 ## Measurements
 
@@ -112,19 +129,33 @@ cannot keep up. HotSpot is 8u with default options.
 
 | | startup | CPU used by then | exploring | tick | peak RSS |
 |---|---|---|---|---|---|
-| **default** | **73 s** | 79 s | 50 s | 8.0 ms | 2.2 GB |
-| loading references before every use, as Cranelift does | 77 s | 83 s | 52 s | 8.9 ms | 2.4 GB |
-| HotSpot | 105 s | 185 s | 34 s | 5.6 ms | 3.4 GB |
+| **now** | **56 s** | 65 s | 40 s | 5.6 ms | 2.2 GB |
+| before the last round of work on speed | 68 s | 74 s | 49 s | 7.2 ms | 2.3 GB |
+| HotSpot | 104 s | 183 s | 33 s | 4.9 ms | 3.5 GB |
 
-The first two rows are means of four runs, made side by side; HotSpot's is of
-two. The default was better in each of the four pairs, except in memory, where
-the difference is within the noise.
+These are means of four, two and three runs. The gains are from compiled code
+that does less for calls, field accesses and checks, and from a collector
+that shares its work between threads.
 
-Compiling in the background was measured on its own before that, in the same
-way: startup took 88 s with it and 92 s without (`-Xbatch`), and nothing else
-changed much.
+Pauses for the collector once the server is up, while exploring and after it:
 
-These are earlier measurements, without either. The machine's speed varies by
+| | minor collections | mean | longest | all of them | full collections |
+|---|---|---|---|---|---|
+| **now** | 274 | 4.6 ms | 28 ms | 1.3 s | one, 0.9 s |
+| before | 270 | 11 ms | 43 ms | 3.0 s | none |
+| HotSpot | 17 | 109 ms | 216 ms | 1.9 s | none |
+
+A full collection comes when the old generation has doubled, so whether one
+falls into these minutes depends on how the last one during startup went.
+During startup, the longest full collection takes 0.6 to 0.8 s now, and took 1.4 s
+before; HotSpot's took 2.4 s.
+
+Two choices were measured on their own before that, in the same way. Compiling
+in the background brought startup from 92 s (`-Xbatch`) to 88 s, and keeping
+references in registers between calls, instead of loading them before every
+use, from 77 s to 73 s.
+
+These are earlier measurements, without any of that. The machine's speed varies by
 10 to 15% from day to day, so compare them only with each other:
 
 | | startup | CPU used by then | exploring | tick | peak RSS |
@@ -148,15 +179,16 @@ Thresholds of 300, 1000 and 3000 calls make no difference beyond noise (82 to
 allocator compiles faster but costs 30 s of startup and half the speed in
 game; its `speed` optimization level gains nothing measurable.
 
-Small programs, wall time and peak RSS, 4 cores:
+Small programs, wall time and peak RSS, 4 cores. The Zig column and the ASM
+rows are from an earlier day:
 
 | | jvm8 | Zig interpreter | HotSpot |
 |---|---|---|---|
-| Hello | 11 ms, 15 MB | 12 ms, 13 MB | 81 ms, 25 MB |
-| `tests/Bench.java` | 101 ms, 31 MB | 331 ms, 26 MB | 389 ms, 66 MB |
+| Hello | 9 ms, 16 MB | 12 ms, 13 MB | 32 ms, 26 MB |
+| `tests/Bench.java` | 85 ms, 34 MB | 331 ms, 26 MB | 211 ms, 67 MB |
 | ASM transforming 1500 classes | 0.39 s, 70 MB | 1.96 s, 68 MB | 0.50 s, 235 MB |
 | the same four times | 1.01 s, 90 MB | 7.51 s, 68 MB | 1.02 s, 367 MB |
-| allocation (GcBench, 114 MB live) | 1.17 s, 168 MB | 6.39 s, 157 MB | 1.41 s, 424 MB |
+| allocation (GcBench, 114 MB live) | 0.87 s, 175 MB | 6.39 s, 157 MB | 1.12 s, 420 MB |
 
 ## Limits
 
@@ -165,7 +197,7 @@ Small programs, wall time and peak RSS, 4 cores:
 - `-Xmx` is at most 3.25 GB, because references are plain 32-bit addresses.
 - `invokedynamic` supports `LambdaMetafactory` and `altMetafactory`, which is
   every call site javac 8 emits. Method handles work fully.
-- Weak and soft references behave as strong ones, and finalizers never run.
+- Finalizers never run.
 - Classes are never unloaded, and there is no bytecode verifier.
 - Elliptic curves are secp256r1, secp384r1, secp521r1 and secp256k1. HotSpot
   knows more, which its default security settings turn off for TLS.
@@ -179,7 +211,8 @@ Small programs, wall time and peak RSS, 4 cores:
 | `src/main.rs`, `launch.rs` | command line, boot sequence, `main`, shutdown |
 | `src/interp.rs` | the interpreter, and calls between it and compiled code |
 | `src/translate.rs` | bytecode to Cranelift IR |
-| `src/inline.rs` | which methods can replace their calls |
+| `src/outline.rs` | a method's blocks and loops, and what loops leave unchanged |
+| `src/inline.rs` | which methods can replace their calls, or are built in |
 | `src/spill.rs` | where references are during calls: in the frame, for the collector |
 | `src/jit.rs` | running Cranelift, in the background or not, installing code, entry stubs, native method wrappers |
 | `src/rt.rs` | runtime functions compiled code calls |
