@@ -310,6 +310,12 @@ fn notify_all_of(m: &mut Monitor) {
         wake(w);
     }
 }
+/// Wakes all threads that wait on `obj`, whoever has its monitor.
+pub fn notify_waiting(obj: Ref) {
+    if let Some(m) = vm().monitors.get_mut(&obj.0) {
+        notify_all_of(m);
+    }
+}
 fn notify_all(_: T, a: Args) -> R<u64> {
     notify_all_of(owned(a.r(0))?);
     Ok(0)

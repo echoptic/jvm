@@ -57,6 +57,10 @@ const WINDOW: u32 = 64 << 10;
 /// rest is the element size, or the number of reference fields.
 pub const GC_ARRAY: u32 = 1 << 31;
 pub const GC_REF_ARRAY: u32 = 1 << 30;
+/// Set for java.lang.ref.SoftReference, or WeakReference and
+/// PhantomReference, and their subclasses.
+pub const GC_SOFT: u32 = 1 << 29;
+pub const GC_WEAK: u32 = 1 << 28;
 
 impl Ref {
     #[inline(always)]
@@ -172,7 +176,13 @@ pub struct Heap {
     /// How many threads collect more than `parallel` bytes.
     pub threads: usize,
     pub parallel: u32,
+    /// Kept free at the end of the heap for VM code.
+    reserve: u32,
     pub full_requested: bool,
+    /// The next full collection clears all soft references.
+    pub clear_soft: bool,
+    /// What the last full collection left below the limit.
+    spare: u32,
     pub minor_count: u32,
     pub full_count: u32,
     pub minor_ns: u64,
@@ -204,7 +214,10 @@ impl Heap {
             threads: std::thread::available_parallelism().map_or(1, |n| n.get().min(4)),
             survived: 0,
             parallel: 24 << 20,
+            reserve: 0,
             full_requested: false,
+            clear_soft: false,
+            spare: u32::MAX,
             minor_count: 0,
             full_count: 0,
             minor_ns: 0,
@@ -225,7 +238,12 @@ impl Heap {
     }
     /// Where allocation should stop for a collection.
     fn trigger(&self) -> u32 {
-        if self.nursery != 0 { self.young_start.saturating_add(self.nursery).min(self.end) } else { self.soft_limit }
+        let t = if self.nursery != 0 { self.young_start.saturating_add(self.nursery) } else { self.soft_limit };
+        t.min(self.end - self.reserve)
+    }
+    /// Room that VM code needs, as it cannot collect when it allocates.
+    fn wanted_reserve(&self) -> u32 {
+        (self.max_bytes() as u32 / 64).clamp(64 << 10, 4 << 20)
     }
 }
 
@@ -340,6 +358,8 @@ pub struct Collector {
     grew: FxHashMap<u32, u64>,
     /// Objects from here on stay young...
     young_from: u32,
+    /// Soft references that were used since then count as strong.
+    soft_since: i64,
     /// ...and will be from here on.
     young: u32,
 }
@@ -349,7 +369,10 @@ struct Marker<'a> {
     c: &'a Collector,
     /// Found, but not looked at.
     stack: Vec<u32>,
+    /// Objects that have an identity hash.
     hashed: Vec<u32>,
+    /// References that do not keep what they refer to.
+    weak: Vec<u32>,
 }
 
 /// What marking threads have to spare for others.
@@ -459,6 +482,11 @@ fn prefetch(a: usize) {
 /// for the same processor as the code around them.
 trait Visitor {
     fn slot(&mut self, s: *mut u32);
+    /// The object at `a` is a soft or weak reference. True if that was all
+    /// there is to do.
+    fn reference(&mut self, _a: u32, _k: K) -> bool {
+        false
+    }
 }
 
 /// Shows `v` every reference slot of the object at `a`.
@@ -473,6 +501,9 @@ fn visit_refs(a: u32, v: &mut impl Visitor) {
                 v.slot(unsafe { p.add(i) });
             }
         }
+        return;
+    }
+    if info & (GC_SOFT | GC_WEAK) != 0 && v.reference(a, k) {
         return;
     }
     for &off in k.get().ref_offsets.iter() {
@@ -492,6 +523,22 @@ impl Visitor for Marker<'_> {
         }
         prefetch(r as usize);
         self.stack.push(r);
+    }
+    fn reference(&mut self, a: u32, k: K) -> bool {
+        let w = &vm().wk;
+        let at = |off: u32| (a + off) as usize as *mut u32;
+        // Null, or old during a minor collection, or enqueued already.
+        if unsafe { *at(w.ref_referent) < self.c.lo || *at(w.ref_next) != 0 } {
+            return false;
+        }
+        if k.gc_info & GC_SOFT != 0 && Ref(a).get::<i64>(w.soft_timestamp) >= self.c.soft_since {
+            return false;
+        }
+        self.weak.push(a);
+        for &off in k.get().ref_offsets.iter().filter(|&&o| o as u32 != w.ref_referent) {
+            self.slot(at(off as u32));
+        }
+        true
     }
 }
 
@@ -608,28 +655,30 @@ impl Marker<'_> {
         }
     }
 
-    /// Marks everything there is, on `threads` threads. Returns the hashed
-    /// objects.
-    fn finish(mut self, threads: usize) -> Vec<u32> {
+    /// Marks everything there is, on `threads` threads. Returns `hashed` and
+    /// `weak`.
+    fn finish(mut self, threads: usize) -> (Vec<u32>, Vec<u32>) {
         if threads == 1 {
             self.drain::<false>(None);
-            return self.hashed;
+            return (self.hashed, self.weak);
         }
         let stacks = self.stack.chunks(1024).map(|s| s.to_vec()).collect();
         let pool = Pool { state: Mutex::new(Spare { stacks, idle: 0, threads }), wake: Condvar::new(), hungry: AtomicUsize::new(0) };
-        let hashed = Mutex::new(vec![]);
+        let found = Mutex::new((self.hashed, self.weak));
         let work = || {
-            let mut m = Marker { c: self.c, stack: vec![], hashed: vec![] };
+            let mut m = Marker { c: self.c, stack: vec![], hashed: vec![], weak: vec![] };
             while let Some(stack) = pool.take() {
                 m.stack = stack;
                 m.drain::<true>(Some(&pool));
             }
-            hashed.lock().unwrap().append(&mut m.hashed);
+            let mut f = found.lock().unwrap();
+            f.0.append(&mut m.hashed);
+            f.1.append(&mut m.weak);
         };
         on_threads(threads, work, || {
             pool.state.lock().unwrap().threads -= 1;
         });
-        hashed.into_inner().unwrap()
+        found.into_inner().unwrap()
     }
 }
 
@@ -645,7 +694,7 @@ impl Collector {
         let shift = ((top - lo) / 64).next_power_of_two().clamp(BLOCK, 1 << 20).trailing_zeros();
         let chunk = |_| Chunk { first: AtomicU32::new(NONE), end: AtomicU32::new(0), moved: AtomicBool::new(false) };
         let chunks = (0..=(top - lo) >> shift).map(chunk).collect();
-        Collector { lo, top, blocks: table, chunks, chunk_shift: shift, grew: FxHashMap::default(), young_from: top, young: top }
+        Collector { lo, top, blocks: table, chunks, chunk_shift: shift, grew: FxHashMap::default(), young_from: top, soft_since: i64::MIN, young: top }
     }
 
     #[inline(always)]
@@ -877,14 +926,14 @@ fn verify_remembered(young: u32) {
 }
 
 /// Collect garbage: a minor collection, followed by a full one when the old
-/// generation has outgrown its limit. Every live reference must be reachable
+/// generation has outgrown its limit or the heap is nearly full. Every live reference must be reachable
 /// from the roots: VM code that got here through compiled code or a call
 /// into Java must hold its references in handles.
 pub fn collect() {
     let h = &mut vm().heap;
     if h.nursery != 0 && !h.full_requested {
         collect_range(false);
-        if cur().top <= h.soft_limit {
+        if cur().top <= h.soft_limit.min(h.end - h.wanted_reserve()) {
             return;
         }
     }
@@ -916,11 +965,18 @@ fn collect_range(full: bool) {
     let mut lap = |i: usize| phases[i] = started.elapsed().as_micros() as u64 - phases[..i].iter().sum::<u64>();
     let mut c = Collector::new(lo, top, if full { vec![] } else { std::mem::take(&mut h.table) });
 
+    if full {
+        // The more room there is, the longer they may stay unused: a second
+        // for each megabyte, like HotSpot.
+        let now = vm().started.elapsed().as_millis() as i64;
+        c.soft_since = if h.clear_soft { i64::MAX } else { now - (h.spare >> 20) as i64 * 1000 };
+    }
+
     // 1. Mark, recording each live object's extent in the block bitmaps:
     // the later phases then visit live objects only. Roots are remembered,
     // because looking for them takes longer than going through them.
     let mut roots: Vec<usize> = vec![];
-    let mut m = Marker { c: &c, stack: vec![], hashed: vec![] };
+    let mut m = Marker { c: &c, stack: vec![], hashed: vec![], weak: vec![] };
     crate::vm::visit_roots(lo, full, |s| {
         if unsafe { *s } >= lo {
             roots.push(s as usize);
@@ -930,7 +986,17 @@ fn collect_range(full: bool) {
     for r in &h.remembered {
         visit_refs(r.0, &mut m);
     }
-    let hashed = m.finish(threads);
+    let (hashed, mut dead) = m.finish(threads);
+    dead.retain(|&a| {
+        let slot = (a + vm().wk.ref_referent) as usize as *mut u32;
+        unsafe {
+            let is_dead = *Ref(*slot).header() & MARK == 0;
+            if is_dead {
+                *slot = 0;
+            }
+            is_dead
+        }
+    });
     lap(0);
 
     // 2. New addresses.
@@ -939,6 +1005,9 @@ fn collect_range(full: bool) {
         c.stay_young(h.young_start.max(top.saturating_sub(h.nursery / 4)));
     }
     c.young = c.young.min(new_top);
+    for a in dead.iter_mut().filter(|a| **a >= lo) {
+        *a = c.forward(*a);
+    }
     crate::threads::update_monitors(&c);
     lap(1);
 
@@ -989,29 +1058,63 @@ fn collect_range(full: bool) {
         // Live data never exceeds half of the limit.
         let want = (h.min_soft as u64).max((new_top - start) as u64 * 2);
         h.soft_limit = (start as u64 + want).min(h.end as u64) as u32;
+        h.spare = h.soft_limit - new_top.min(h.soft_limit);
+        h.clear_soft = false;
         h.full_requested = false;
         h.full_count += 1;
     } else {
         h.minor_count += 1;
         h.survived = new_top - lo;
     }
+    h.reserve = h.wanted_reserve().min((h.end - new_top) / 2);
     // Return the unused tail to the OS, so that resident memory follows
     // the live set; the next young generation's pages stay.
     let keep = (new_top as usize + h.nursery as usize + 0xfff) & !0xfff;
     if keep < dirty as usize {
         unsafe { libc::madvise(keep as *mut _, dirty as usize - keep, libc::MADV_DONTNEED) };
     }
+    hand_over(&dead);
     let ns = started.elapsed().as_nanos() as u64;
     if full { h.full_ns += ns } else { h.minor_ns += ns }
     if h.verbose {
         eprintln!(
-            "[GC {} #{}: {}K -> {}K, limit {}K, {} us, by phase {phases:?}]",
+            "[GC {} #{}: {}K -> {}K, limit {}K, {} us, by phase {phases:?}, {} references cleared]",
             if full { "full" } else { "minor" },
             if full { h.full_count } else { h.minor_count },
             (top - start) / 1024,
             (new_top - start) / 1024,
             (h.soft_limit - start) / 1024,
-            ns / 1000
+            ns / 1000,
+            dead.len()
         );
     }
+}
+
+/// Gives cleared references to the JDK's reference handler, a thread that
+/// waits for them and puts them in their queues.
+fn hand_over(cleared: &[u32]) {
+    let w = &vm().wk;
+    let Some(clock) = w.soft_clock else { return };
+    clock.set_value(vm().started.elapsed().as_millis() as u64);
+    let (Some(pending), Some(lock)) = (w.ref_pending, w.ref_lock) else { return };
+    if cleared.is_empty() {
+        return;
+    }
+    // At the end of its list: the thread may be about to take the first one
+    // off, and does not lock out collections.
+    let mut last = Ref(pending.value() as u32);
+    while !last.is_null() && !last.get::<Ref>(w.ref_discovered).is_null() {
+        last = last.get(w.ref_discovered);
+    }
+    for &r in cleared {
+        let r = Ref(r);
+        r.set_ref(w.ref_next, r);
+        if last.is_null() {
+            pending.set_value(r.0 as u64);
+        } else {
+            last.set_ref(w.ref_discovered, r);
+        }
+        last = r;
+    }
+    crate::threads::notify_waiting(Ref(lock.value() as u32));
 }

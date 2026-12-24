@@ -1,0 +1,12 @@
+enqueued 900, alive 100, strong 100, more null
+map 100, found 100
+phantom true null false true
+old true 0
+enqueue true false true
+cleared null null
+null
+local
+enqueued 900, alive 100, strong 100, more null
+soft, with room: 100
+soft, after running out: 0
+map 100, found 100

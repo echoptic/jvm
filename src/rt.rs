@@ -116,6 +116,11 @@ fn make_room(bytes: u64) {
             vm().heap.full_requested = true;
             heap::collect();
         }
+        if cur().top as u64 + bytes > vm().heap.end as u64 {
+            vm().heap.full_requested = true;
+            vm().heap.clear_soft = true;
+            heap::collect();
+        }
     }
 }
 

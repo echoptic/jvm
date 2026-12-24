@@ -334,9 +334,18 @@ pub struct WellKnown {
     pub mn_vmindex: u32,
     pub thread_status: u32,
     pub thread_eetop: u32,
+    /// Fields of java.lang.ref.Reference and SoftReference.
+    pub ref_referent: u32,
+    pub ref_next: u32,
+    pub ref_discovered: u32,
+    pub ref_pending: Option<F>,
+    pub ref_lock: Option<F>,
+    pub soft_timestamp: u32,
+    pub soft_clock: Option<F>,
 }
 
 pub struct Vm {
+    pub started: std::time::Instant,
     pub strings: StringPool,
     pub class_path: ClassPath,
     pub heap: Heap,
@@ -467,6 +476,7 @@ pub fn create(o: &Options) {
     let mut strings = StringPool::new();
     let n = Names::new(&mut strings);
     let v = Box::new(Vm {
+        started: std::time::Instant::now(),
         strings,
         class_path: ClassPath::default(),
         heap: Heap::new(o.max_heap, o.initial_heap, o.nursery),
@@ -921,6 +931,15 @@ fn define_inner(cf: ClassFile, loader: u32, name: Str) -> Result<K, LoadErr> {
         } else if name.is(b"java/lang/Thread") {
             wk.thread_status = field_offset(p, b"threadStatus", b"I");
             wk.thread_eetop = field_offset(p, b"eetop", b"J");
+        } else if name.is(b"java/lang/ref/Reference") {
+            wk.ref_referent = field_offset(p, b"referent", b"Ljava/lang/Object;");
+            wk.ref_next = field_offset(p, b"next", b"Ljava/lang/ref/Reference;");
+            wk.ref_discovered = field_offset(p, b"discovered", b"Ljava/lang/ref/Reference;");
+            wk.ref_pending = find_field(p, intern(b"pending"), intern(b"Ljava/lang/ref/Reference;"));
+            wk.ref_lock = find_field(p, intern(b"lock"), intern(b"Ljava/lang/ref/Reference$Lock;"));
+        } else if name.is(b"java/lang/ref/SoftReference") {
+            wk.soft_timestamp = field_offset(p, b"timestamp", b"J");
+            wk.soft_clock = find_field(p, intern(b"clock"), intern(b"J"));
         }
     }
     Ok(p)
@@ -976,7 +995,13 @@ fn layout_fields(k: &mut Klass, infos: Vec<FieldInfo>) {
         }
     }
     k.object_bytes = offset;
-    k.gc_info = refs.len() as u32;
+    let reference = match k.name.get() {
+        b"java/lang/ref/SoftReference" if k.loader == 0 => heap::GC_SOFT,
+        b"java/lang/ref/WeakReference" | b"java/lang/ref/PhantomReference" if k.loader == 0 => heap::GC_WEAK,
+        _ if k.super_.is_null() => 0,
+        _ => k.super_.gc_info & (heap::GC_SOFT | heap::GC_WEAK),
+    };
+    k.gc_info = reference | refs.len() as u32;
     k.ref_offsets = if !k.super_.is_null() && refs.len() == k.super_.ref_offsets.len() { k.super_.ref_offsets } else { arena::alloc_slice(refs) };
 
     for f in fields.iter_mut().filter(|f| f.is_static()) {
